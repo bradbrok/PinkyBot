@@ -642,6 +642,12 @@ class StreamingSession(TransportReplacementMixin):
                             except BaseException as cleanup_error:
                                 operation.cleanup_failed = True
                                 self._cleanup_uncertain = True
+                                # Deadline expired or task cancelled during
+                                # cleanup: propagate the timeout, not the
+                                # original connect error (retry was claimed).
+                                if isinstance(cleanup_error,
+                                              (TimeoutError, asyncio.CancelledError)):
+                                    raise
                                 raise exc from cleanup_error
                             self._client = None
                             self._cleanup_uncertain = False
