@@ -1,7 +1,7 @@
 {
   "schema": "pinky-model-roster/1",
-  "revision": 14,
-  "updated": "2026-11-23",
+  "revision": 15,
+  "updated": "2026-11-30",
   "models": [
     {
       "provider": "anthropic",
@@ -342,7 +342,7 @@
         "cache_write_1h": 6.0
       },
       "supports_thinking": true,
-      "active": true,
+      "active": false,
       "sort_order": 50
     },
     {
