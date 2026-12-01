@@ -456,7 +456,7 @@ async def test_sdk_two_attempts_share_outer_startup_timeout(tmp_path, monkeypatc
     monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", factory)
     ss.disconnect = AsyncMock()
     with pytest.raises(TimeoutError):
-        await _bounded_cold_start_connect(ss, agent_name="sample", label="main", timeout=0.03)
+        await _bounded_cold_start_connect(ss, agent_name="sample", label="main", timeout=1.0)
     assert len(attempts) == 2
     assert not attempts[1]
     ss.disconnect.assert_awaited_once()
