@@ -1377,11 +1377,32 @@ def _shared_mcp_endpoints() -> set[tuple[str, int]]:
     )}
 
 
+def _read_managed_mcp_names(agent_name: str, work_dir: Path) -> set[str]:
+    """Read prior ownership without claiming untracked configuration entries."""
+    try:
+        path = resolve_agent_path(agent_name, work_dir, ".mcp.managed.json")
+        metadata = json.loads(path.read_text())
+        if (
+            not isinstance(metadata, dict)
+            or type(metadata.get("version")) is not int
+            or metadata["version"] != 1
+            or not isinstance(metadata.get("names"), list)
+            or not all(isinstance(name, str) for name in metadata["names"])
+        ):
+            raise ValueError("invalid managed MCP metadata")
+        return set(metadata["names"])
+    except Exception as exc:
+        _log(f"api: managed MCP names unavailable ({type(exc).__name__}); using empty set")
+        return set()
+
+
 def _write_mcp_json(
     work_dir: Path,
     agent_name: str,
     agent_registry=None,
     skill_store=None,
+    *,
+    drop: set[str] | None = None,
 ) -> None:
     """Write .mcp.json with default MCP servers + skill-provided servers for an agent.
 
@@ -1567,9 +1588,11 @@ def _write_mcp_json(
                 mcp_config["mcpServers"][server_name] = server_cfg
 
     # Merge custom MCP servers from DB
+    disabled: set[str] = set()
     if agent_registry:
         for srv in agent_registry.list_mcp_servers(agent_name):
             if not srv["enabled"]:
+                disabled.add(srv["server_name"])
                 continue
             sname = srv["server_name"]
             if sname in mcp_config["mcpServers"]:
@@ -1583,6 +1606,10 @@ def _write_mcp_json(
                 entry["env"] = env
             mcp_config["mcpServers"][sname] = entry
 
+    # Remove only previously managed or explicitly disabled/deleted names.
+    produced = set(mcp_config["mcpServers"])
+    remove = (_read_managed_mcp_names(agent_name, work_dir) | disabled | (drop or set())) - produced
+
     # Merge with existing .mcp.json if present
     mcp_json = resolve_agent_path(agent_name, work_dir, ".mcp.json")
     if mcp_json.exists():
@@ -1590,6 +1617,8 @@ def _write_mcp_json(
             existing = json.loads(mcp_json.read_text())
             # Remove legacy pinky-outreach (replaced by pinky-messaging)
             existing.setdefault("mcpServers", {}).pop("pinky-outreach", None)
+            for name in remove:
+                existing["mcpServers"].pop(name, None)
             existing["mcpServers"].update(mcp_config["mcpServers"])
             mcp_config = existing
         except Exception:
@@ -1606,6 +1635,19 @@ def _write_mcp_json(
     except OSError:
         # Best-effort hardening — a failed chmod must not block agent setup.
         pass
+
+    # Publish ownership only after the configuration itself was written.
+    try:
+        managed_path = resolve_agent_path(agent_name, work_dir, ".mcp.managed.json")
+        managed_path = replace_agent_text(
+            agent_name,
+            work_dir,
+            managed_path,
+            json.dumps({"version": 1, "names": sorted(produced)}, indent=2),
+        )
+        os.chmod(managed_path, 0o600)
+    except Exception as exc:
+        _log(f"api: could not write managed MCP names ({type(exc).__name__})")
 
 
 def _check_installed_deps_drift(repo_dir: str) -> list[dict]:
@@ -11616,7 +11658,9 @@ npm run build</pre>
         if not agents.delete_mcp_server(name, server_name):
             raise HTTPException(404, f"MCP server '{server_name}' not found")
         work_dir = Path(agent.working_dir).resolve() if agent.working_dir else Path(".")
-        _write_mcp_json(work_dir, name, agent_registry=agents, skill_store=skills)
+        _write_mcp_json(
+            work_dir, name, agent_registry=agents, skill_store=skills, drop={server_name},
+        )
         return {"deleted": True, "server_name": server_name}
 
     @app.post("/agents/{name}/mcp-servers/{server_name}/toggle")
