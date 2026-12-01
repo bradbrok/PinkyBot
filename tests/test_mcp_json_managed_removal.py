@@ -615,3 +615,23 @@ def test_registration_snapshot_restores_managed_sidecar(configuration, existing)
         assert stat.S_IMODE(sidecar.stat().st_mode) == 0o640
     else:
         assert not sidecar.exists()
+
+
+@pytest.mark.parametrize("target_name", [".mcp.json", "manual-ledger.json"])
+def test_registration_snapshot_restores_the_named_sidecar_link(configuration, target_name):
+    f = configuration
+    target = f.work / target_name
+    before = b'{"mcpServers": {"manual-tool": {"command": "manual"}}}'
+    target.write_bytes(before)
+    sidecar = f.work / ".mcp.managed.json"
+    sidecar.symlink_to(target)
+    capture = closure(f.app, "_capture_registration_workspace")
+    restore = closure(f.app, "_restore_registration_workspace")
+    snapshot = capture("worker", f.work)
+    try:
+        write_config(f)
+    finally:
+        restore(snapshot)
+    assert sidecar.is_symlink()
+    assert sidecar.readlink() == target
+    assert target.read_bytes() == before

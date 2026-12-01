@@ -8984,6 +8984,12 @@ npm run build</pre>
             except OSError:
                 shutil.copy2(source, destination, follow_symlinks=False)
 
+    def _registration_managed_path(agent_name: str, work_dir: Path, relative: str) -> Path:
+        """Capture the sidecar's named node, preserving a pre-existing link itself."""
+        if relative == ".mcp.managed.json":
+            return resolve_agent_path(agent_name, work_dir) / relative
+        return resolve_agent_path(agent_name, work_dir, relative)
+
     def _capture_registration_workspace(agent_name: str, work_dir: Path) -> dict:
         """Capture only the files registration may create or rewrite."""
         backup_dir = Path(tempfile.mkdtemp(prefix="pinky-agent-registration-"))
@@ -8997,7 +9003,7 @@ npm run build</pre>
             file_targets = {}
             if root_existed:
                 for rel in registration_managed_files:
-                    source = resolve_agent_path(agent_name, work_dir, rel)
+                    source = _registration_managed_path(agent_name, work_dir, rel)
                     file_targets[rel] = source
                     existed = _path_node_exists(source)
                     files_existed[rel] = existed
@@ -9008,7 +9014,7 @@ npm run build</pre>
                     rel: False for rel in registration_managed_files
                 }
                 file_targets = {
-                    rel: resolve_agent_path(agent_name, work_dir, rel)
+                    rel: _registration_managed_path(agent_name, work_dir, rel)
                     for rel in registration_managed_files
                 }
             return {
