@@ -209,6 +209,7 @@ def test_unknown_or_non_worktree_reset_is_conservative(worktree, principal, deci
 @pytest.mark.parametrize("tool", ["Write", "Edit", "NotebookEdit"])
 @pytest.mark.parametrize("path", [
     "/work/sample/.claude/hook_tool_policy.py", "/work/sample/.mcp.json",
+    "/work/sample/.mcp.managed.json",
     "/home/test/.claude/settings.json", "/home/test/.claude/settings.local.json",
 ])
 def test_self_modification_guards_file_tools(tool, path):
