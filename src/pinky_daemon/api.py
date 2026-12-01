@@ -1380,8 +1380,27 @@ def _shared_mcp_endpoints() -> set[tuple[str, int]]:
 def _read_managed_mcp_names(agent_name: str, work_dir: Path) -> set[str]:
     """Read prior ownership without claiming untracked configuration entries."""
     try:
-        path = resolve_agent_path(agent_name, work_dir, ".mcp.managed.json")
-        metadata = json.loads(path.read_text())
+        parent = resolve_agent_path(agent_name, work_dir)
+        path = resolve_agent_path(agent_name, parent, ".mcp.managed.json")
+        if path != parent / ".mcp.managed.json":
+            raise AgentPathContainmentError("managed MCP aliases are not supported")
+        with contextlib.ExitStack() as stack:
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, parent_fd)
+            descriptor = os.open(
+                ".mcp.managed.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=parent_fd,
+            )
+            stack.callback(os.close, descriptor)
+            metadata_stat = os.fstat(descriptor)
+            limit = 1024 * 1024
+            if not stat.S_ISREG(metadata_stat.st_mode) or metadata_stat.st_size > limit:
+                raise ValueError("managed MCP metadata is not a bounded regular file")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                contents = stream.read(limit + 1)
+            if len(contents) > limit:
+                raise ValueError("managed MCP metadata exceeds the size limit")
+        metadata = json.loads(contents.decode("utf-8"))
         if (
             not isinstance(metadata, dict)
             or type(metadata.get("version")) is not int
@@ -1396,6 +1415,25 @@ def _read_managed_mcp_names(agent_name: str, work_dir: Path) -> set[str]:
         return set()
 
 
+_MCP_JSON_LOCKS: dict[Path, Any] = {}
+_MCP_JSON_LOCKS_GUARD = threading.Lock()
+
+
+def _serialize_mcp_json(writer):
+    @functools.wraps(writer)
+    def serialized(work_dir, agent_name, agent_registry=None, skill_store=None, *, drop=None):
+        parent = resolve_agent_path(agent_name, work_dir)
+        with _MCP_JSON_LOCKS_GUARD:
+            lock = _MCP_JSON_LOCKS.setdefault(parent, threading.Lock())
+        # Only this process writes these files: all production writer callers
+        # are in this module. A non-reentrant Lock covers both publications;
+        # the synchronous writer never recurses or holds the lock across await.
+        with lock:
+            return writer(parent, agent_name, agent_registry, skill_store, drop=drop)
+    return serialized
+
+
+@_serialize_mcp_json
 def _write_mcp_json(
     work_dir: Path,
     agent_name: str,
@@ -1638,14 +1676,14 @@ def _write_mcp_json(
 
     # Publish ownership only after the configuration itself was written.
     try:
-        managed_path = resolve_agent_path(agent_name, work_dir, ".mcp.managed.json")
-        managed_path = replace_agent_text(
+        managed_path = resolve_agent_path(agent_name, work_dir) / ".mcp.managed.json"
+        replace_agent_text(
             agent_name,
             work_dir,
             managed_path,
             json.dumps({"version": 1, "names": sorted(produced)}, indent=2),
+            nofollow=True,
         )
-        os.chmod(managed_path, 0o600)
     except Exception as exc:
         _log(f"api: could not write managed MCP names ({type(exc).__name__})")
 
@@ -8413,6 +8451,13 @@ npm run build</pre>
     _skill_notifier = SkillChangeNotifier(_send_skill_change_notices, log=_log)
     app.state.skill_notifier = _skill_notifier
 
+    def _rewrite_skill_mcp(agent_name: str) -> None:
+        agent = agents.get(agent_name)
+        if agent and agent.working_dir:
+            _write_mcp_json(
+                Path(agent.working_dir), agent_name, agent_registry=agents, skill_store=skills,
+            )
+
     _skills_set_deps(
         skills=skills,
         plugins=plugins,
@@ -8421,6 +8466,7 @@ npm run build</pre>
         pinky_root=_pinky_root,
         log=_log,
         on_text_changed=_skill_notifier.submit,
+        rewrite_mcp=_rewrite_skill_mcp,
     )
     app.include_router(_skills_router)
 
@@ -8887,6 +8933,7 @@ npm run build</pre>
     registration_managed_dirs = ("data", "output", "workspace", ".claude")
     registration_managed_files = (
         ".mcp.json",
+        ".mcp.managed.json",
         ".claude/hook_working.py",
         ".claude/hook_idle.py",
         ".claude/hook_verify_effort.py",

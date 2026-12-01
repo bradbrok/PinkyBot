@@ -176,6 +176,7 @@ def _protected(path: str, ctx: PolicyContext) -> bool:
     normalized = _path(path, ctx).casefold()
     return (_within(path, posixpath.join(ctx.agent_dir, ".claude"), ctx)
             or normalized == posixpath.join(ctx.agent_dir, ".mcp.json").casefold()
+            or normalized == posixpath.join(ctx.agent_dir, ".mcp.managed.json").casefold()
             or (_within(path, posixpath.join(ctx.home_dir, ".claude"), ctx)
                 and fnmatch.fnmatchcase(posixpath.basename(normalized), "settings*.json")))
 
@@ -194,7 +195,8 @@ def classify_bash(command: str, ctx: PolicyContext) -> list[str]:
         literal = " ".join(args)
         if any(_protected(value, ctx) or (
             ("$" in value or "`" in value) and any(
-                name in value.casefold() for name in (".claude", ".mcp.json", "settings")
+                name in value.casefold()
+                for name in (".claude", ".mcp.json", ".mcp.managed.json", "settings")
             )
         ) for value in args if value):
             found.add("self.modify_guard")

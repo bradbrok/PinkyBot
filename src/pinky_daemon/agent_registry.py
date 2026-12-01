@@ -176,8 +176,13 @@ def replace_agent_text(
     content: str,
     *,
     create_only: bool = False,
+    nofollow: bool = False,
 ) -> Path:
     """Publish a contained file; create-only refuses even dangling leaf links."""
+    if nofollow:
+        return _replace_agent_text_nofollow(
+            agent_name, agent_dir, path, content, create_only=create_only,
+        )
     if create_only:
         requested = Path(path)
         target = resolve_agent_path(agent_name, agent_dir, requested.parent) / requested.name
@@ -200,6 +205,56 @@ def replace_agent_text(
     finally:
         temp_path.unlink(missing_ok=True)
     return target
+
+
+def _replace_agent_text_nofollow(
+    agent_name: str,
+    agent_dir: str | Path,
+    path: str | Path,
+    content: str,
+    *,
+    create_only: bool,
+) -> Path:
+    """Pin the contained parent and replace the named leaf without resolving it."""
+    requested = Path(path)
+    parent = resolve_agent_path(agent_name, agent_dir, requested.parent)
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = None
+    try:
+        for _ in range(10):
+            candidate = f".{requested.name}.{secrets.token_hex(8)}"
+            try:
+                descriptor = os.open(
+                    candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600, dir_fd=parent_fd,
+                )
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
+        else:
+            raise FileExistsError("could not allocate publication file")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create_only:
+            os.link(
+                temporary, requested.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+        else:
+            os.replace(temporary, requested.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    finally:
+        try:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(parent_fd)
+    return parent / requested.name
 
 
 def _log(msg: str) -> None:

@@ -50,6 +50,7 @@ _manager: Any = None
 _pinky_root: Path | None = None
 _log: Callable[[str], None] | None = None
 _on_text_changed: Callable[[list[tuple[str, str, str]]], None] | None = None
+_rewrite_mcp: Callable[[str], None] | None = None
 
 
 def set_dependencies(
@@ -61,9 +62,11 @@ def set_dependencies(
     pinky_root: Path,
     log: Callable[[str], None],
     on_text_changed: Callable[[list[tuple[str, str, str]]], None] | None = None,
+    rewrite_mcp: Callable[[str], None] | None = None,
 ) -> None:
     """Wire shared instances and helpers for the skills router."""
     global _skills, _plugins, _agents, _manager, _pinky_root, _log, _on_text_changed
+    global _rewrite_mcp
     _skills = skills
     _plugins = plugins
     _agents = agents
@@ -71,6 +74,32 @@ def set_dependencies(
     _pinky_root = pinky_root
     _log = log
     _on_text_changed = on_text_changed
+    _rewrite_mcp = rewrite_mcp
+
+
+def _materialized_mcp_recipients(name: str) -> list[str]:
+    """Capture direct and shared recipients before changing the catalog row."""
+    skill = _skills.get(name)
+    if skill is None or not skill.mcp_server_config:
+        return []
+    candidates = set(_skills.assigned_agents(name))
+    if skill.shared:
+        candidates.update(agent.name for agent in _agents.list())
+    return sorted(
+        agent for agent in candidates
+        if name in _skills.materialize_for_agent(agent)["mcp_servers"]
+    )
+
+
+def _rewrite_mcp_recipients(agents: list[str]) -> None:
+    if _rewrite_mcp is None:
+        return
+    for agent in agents:
+        try:
+            _rewrite_mcp(agent)
+        except Exception as exc:
+            if _log:
+                _log(f"skills: MCP rewrite for {agent} failed: {type(exc).__name__}")
 
 
 def _text_change(before, after) -> tuple[str, str, str] | None:
@@ -413,9 +442,11 @@ async def delete_skill(name: str, request: Request):
     internal_caller = getattr(request.state, "internal_caller", "")
     _reject_agent_catalog_overwrite(name, internal_caller)
     _reject_if_core(name, "delete")
+    recipients = _materialized_mcp_recipients(name)
     deleted = _skills.delete(name)
     if not deleted:
         raise HTTPException(404, f"Skill '{name}' not found")
+    _rewrite_mcp_recipients(recipients)
     return {"deleted": True, "name": name}
 
 
@@ -435,8 +466,10 @@ async def disable_skill(name: str, request: Request):
     internal_caller = getattr(request.state, "internal_caller", "")
     _reject_agent_catalog_overwrite(name, internal_caller)
     _reject_if_core(name, "disable")
+    recipients = _materialized_mcp_recipients(name)
     if not _skills.disable(name):
         raise HTTPException(404, f"Skill '{name}' not found")
+    _rewrite_mcp_recipients(recipients)
     return {"disabled": True, "name": name}
 
 
