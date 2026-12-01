@@ -1384,22 +1384,25 @@ def _read_managed_mcp_names(agent_name: str, work_dir: Path) -> set[str]:
         path = resolve_agent_path(agent_name, parent, ".mcp.managed.json")
         if path != parent / ".mcp.managed.json":
             raise AgentPathContainmentError("managed MCP aliases are not supported")
-        with contextlib.ExitStack() as stack:
-            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            stack.callback(os.close, parent_fd)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
             descriptor = os.open(
                 ".mcp.managed.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                 dir_fd=parent_fd,
             )
-            stack.callback(os.close, descriptor)
-            metadata_stat = os.fstat(descriptor)
-            limit = 1024 * 1024
-            if not stat.S_ISREG(metadata_stat.st_mode) or metadata_stat.st_size > limit:
-                raise ValueError("managed MCP metadata is not a bounded regular file")
-            with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                contents = stream.read(limit + 1)
-            if len(contents) > limit:
-                raise ValueError("managed MCP metadata exceeds the size limit")
+            try:
+                metadata_stat = os.fstat(descriptor)
+                limit = 1024 * 1024
+                if not stat.S_ISREG(metadata_stat.st_mode) or metadata_stat.st_size > limit:
+                    raise ValueError("managed MCP metadata is not a bounded regular file")
+                with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                    contents = stream.read(limit + 1)
+                if len(contents) > limit:
+                    raise ValueError("managed MCP metadata exceeds the size limit")
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(parent_fd)
         metadata = json.loads(contents.decode("utf-8"))
         if (
             not isinstance(metadata, dict)

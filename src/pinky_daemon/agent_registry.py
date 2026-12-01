@@ -35,7 +35,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -248,10 +248,8 @@ def _replace_agent_text_nofollow(
     finally:
         try:
             if temporary is not None:
-                try:
+                with suppress(FileNotFoundError):
                     os.unlink(temporary, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
         finally:
             os.close(parent_fd)
     return parent / requested.name
