@@ -19,9 +19,8 @@ from pinky_daemon.auth import SESSION_COOKIE_NAME, create_session_cookie
 from pinky_daemon.transport_state import SessionState as TransportSessionState
 from pinky_self.server import create_server
 from tests.conftest import TEST_SESSION_SECRET
-from tests.isolated_policy_support import closure
+from tests.isolated_policy_support import closure, replace_cell, signed
 from tests.isolated_policy_support import daemon as daemon
-from tests.isolated_policy_support import replace_cell, signed
 
 pytestmark = pytest.mark.real_auth
 
