@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from pinky_daemon import api
 from pinky_daemon.auth import SESSION_COOKIE_NAME, create_session_cookie
-from pinky_daemon.transport import TransportSessionState
+from pinky_daemon.transport_state import SessionState as TransportSessionState
 from pinky_self.server import create_server
 from tests.conftest import TEST_SESSION_SECRET
 from tests.isolated_policy_support import closure
