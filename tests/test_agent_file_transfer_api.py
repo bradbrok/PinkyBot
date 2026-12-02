@@ -189,8 +189,9 @@ def test_symlink_source_is_resolved_once_and_the_target_path_is_copied(transfer_
 
 
 @pytest.mark.parametrize("target", ["tenant", "peer"])
-def test_isolated_caller_is_refused_without_copy(transfer_api, target):
+def test_isolated_caller_is_refused_without_copy(transfer_api, monkeypatch, target):
     h = transfer_api
+    monkeypatch.setenv("PINKY_ISOLATED_POLICY_MODE", "off")
     response = h.post(target, sender="tenant", caller="tenant", file_path="relative.bin")
     assert response.status_code == 403, response.text
     if target == "tenant":
@@ -201,8 +202,9 @@ def test_isolated_caller_is_refused_without_copy(transfer_api, target):
     h.delivery.assert_not_awaited()
 
 
-def test_isolated_body_actor_guard_runs_before_blanket_refusal(transfer_api):
+def test_isolated_body_actor_guard_runs_before_blanket_refusal(transfer_api, monkeypatch):
     h = transfer_api
+    monkeypatch.setenv("PINKY_ISOLATED_POLICY_MODE", "off")
     response = h.post("tenant", sender="normal", caller="tenant")
     assert response.status_code == 403, response.text
     assert "isolated agent may only act as itself" in response.text
@@ -213,6 +215,7 @@ def test_isolated_body_actor_guard_runs_before_blanket_refusal(transfer_api):
 @pytest.mark.parametrize("flag", [None, "false"])
 def test_uncertain_verified_caller_is_refused(transfer_api, monkeypatch, flag):
     h = transfer_api
+    monkeypatch.setenv("PINKY_ISOLATED_POLICY_MODE", "off")
     get = h.d.agents.get
     row = copy(get("normal"))
     row.isolated = flag
