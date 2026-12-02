@@ -161,7 +161,7 @@ def test_fixed_agent_paths_are_covered_by_boot_ownership():
     source_root = Path(__file__).resolve().parents[1] / "src"
     owned = getattr(store_catalog, "_DAEMON_AGENT_SUBDIRECTORIES", frozenset())
     # Exact root files are inspected without descending into a directory.
-    root_files = {".mcp.json", "CLAUDE.md"}
+    root_files = {".mcp.json", ".mcp.managed.json", "CLAUDE.md"}
     # These are discovered/read but never materialized by the daemon.
     read_only = {
         "pinky_daemon/skill_loader.py": {".pinky", ".agents", "skills"},

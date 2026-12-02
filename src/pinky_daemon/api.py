@@ -1377,11 +1377,73 @@ def _shared_mcp_endpoints() -> set[tuple[str, int]]:
     )}
 
 
+def _read_managed_mcp_names(agent_name: str, work_dir: Path) -> set[str]:
+    """Read prior ownership without claiming untracked configuration entries."""
+    try:
+        parent = resolve_agent_path(agent_name, work_dir)
+        path = resolve_agent_path(agent_name, parent, ".mcp.managed.json")
+        if path != parent / ".mcp.managed.json":
+            raise AgentPathContainmentError("managed MCP aliases are not supported")
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            descriptor = os.open(
+                ".mcp.managed.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=parent_fd,
+            )
+            try:
+                metadata_stat = os.fstat(descriptor)
+                limit = 1024 * 1024
+                if not stat.S_ISREG(metadata_stat.st_mode) or metadata_stat.st_size > limit:
+                    raise ValueError("managed MCP metadata is not a bounded regular file")
+                with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                    contents = stream.read(limit + 1)
+                if len(contents) > limit:
+                    raise ValueError("managed MCP metadata exceeds the size limit")
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(parent_fd)
+        metadata = json.loads(contents.decode("utf-8"))
+        if (
+            not isinstance(metadata, dict)
+            or type(metadata.get("version")) is not int
+            or metadata["version"] != 1
+            or not isinstance(metadata.get("names"), list)
+            or not all(isinstance(name, str) for name in metadata["names"])
+        ):
+            raise ValueError("invalid managed MCP metadata")
+        return set(metadata["names"])
+    except Exception as exc:
+        _log(f"api: managed MCP names unavailable ({type(exc).__name__}); using empty set")
+        return set()
+
+
+_MCP_JSON_LOCKS: dict[Path, Any] = {}
+_MCP_JSON_LOCKS_GUARD = threading.Lock()
+
+
+def _serialize_mcp_json(writer):
+    @functools.wraps(writer)
+    def serialized(work_dir, agent_name, agent_registry=None, skill_store=None, *, drop=None):
+        parent = resolve_agent_path(agent_name, work_dir)
+        with _MCP_JSON_LOCKS_GUARD:
+            lock = _MCP_JSON_LOCKS.setdefault(parent, threading.Lock())
+        # Only this process writes these files: all production writer callers
+        # are in this module. A non-reentrant Lock covers both publications;
+        # the synchronous writer never recurses or holds the lock across await.
+        with lock:
+            return writer(parent, agent_name, agent_registry, skill_store, drop=drop)
+    return serialized
+
+
+@_serialize_mcp_json
 def _write_mcp_json(
     work_dir: Path,
     agent_name: str,
     agent_registry=None,
     skill_store=None,
+    *,
+    drop: set[str] | None = None,
 ) -> None:
     """Write .mcp.json with default MCP servers + skill-provided servers for an agent.
 
@@ -1567,9 +1629,11 @@ def _write_mcp_json(
                 mcp_config["mcpServers"][server_name] = server_cfg
 
     # Merge custom MCP servers from DB
+    disabled: set[str] = set()
     if agent_registry:
         for srv in agent_registry.list_mcp_servers(agent_name):
             if not srv["enabled"]:
+                disabled.add(srv["server_name"])
                 continue
             sname = srv["server_name"]
             if sname in mcp_config["mcpServers"]:
@@ -1583,6 +1647,10 @@ def _write_mcp_json(
                 entry["env"] = env
             mcp_config["mcpServers"][sname] = entry
 
+    # Remove only previously managed or explicitly disabled/deleted names.
+    produced = set(mcp_config["mcpServers"])
+    remove = (_read_managed_mcp_names(agent_name, work_dir) | disabled | (drop or set())) - produced
+
     # Merge with existing .mcp.json if present
     mcp_json = resolve_agent_path(agent_name, work_dir, ".mcp.json")
     if mcp_json.exists():
@@ -1590,6 +1658,8 @@ def _write_mcp_json(
             existing = json.loads(mcp_json.read_text())
             # Remove legacy pinky-outreach (replaced by pinky-messaging)
             existing.setdefault("mcpServers", {}).pop("pinky-outreach", None)
+            for name in remove:
+                existing["mcpServers"].pop(name, None)
             existing["mcpServers"].update(mcp_config["mcpServers"])
             mcp_config = existing
         except Exception:
@@ -1606,6 +1676,19 @@ def _write_mcp_json(
     except OSError:
         # Best-effort hardening — a failed chmod must not block agent setup.
         pass
+
+    # Publish ownership only after the configuration itself was written.
+    try:
+        managed_path = resolve_agent_path(agent_name, work_dir) / ".mcp.managed.json"
+        replace_agent_text(
+            agent_name,
+            work_dir,
+            managed_path,
+            json.dumps({"version": 1, "names": sorted(produced)}, indent=2),
+            nofollow=True,
+        )
+    except Exception as exc:
+        _log(f"api: could not write managed MCP names ({type(exc).__name__})")
 
 
 def _check_installed_deps_drift(repo_dir: str) -> list[dict]:
@@ -8371,6 +8454,13 @@ npm run build</pre>
     _skill_notifier = SkillChangeNotifier(_send_skill_change_notices, log=_log)
     app.state.skill_notifier = _skill_notifier
 
+    def _rewrite_skill_mcp(agent_name: str) -> None:
+        agent = agents.get(agent_name)
+        if agent and agent.working_dir:
+            _write_mcp_json(
+                Path(agent.working_dir), agent_name, agent_registry=agents, skill_store=skills,
+            )
+
     _skills_set_deps(
         skills=skills,
         plugins=plugins,
@@ -8379,6 +8469,7 @@ npm run build</pre>
         pinky_root=_pinky_root,
         log=_log,
         on_text_changed=_skill_notifier.submit,
+        rewrite_mcp=_rewrite_skill_mcp,
     )
     app.include_router(_skills_router)
 
@@ -8845,6 +8936,7 @@ npm run build</pre>
     registration_managed_dirs = ("data", "output", "workspace", ".claude")
     registration_managed_files = (
         ".mcp.json",
+        ".mcp.managed.json",
         ".claude/hook_working.py",
         ".claude/hook_idle.py",
         ".claude/hook_verify_effort.py",
@@ -8895,6 +8987,12 @@ npm run build</pre>
             except OSError:
                 shutil.copy2(source, destination, follow_symlinks=False)
 
+    def _registration_managed_path(agent_name: str, work_dir: Path, relative: str) -> Path:
+        """Capture the sidecar's named node, preserving a pre-existing link itself."""
+        if relative == ".mcp.managed.json":
+            return resolve_agent_path(agent_name, work_dir) / relative
+        return resolve_agent_path(agent_name, work_dir, relative)
+
     def _capture_registration_workspace(agent_name: str, work_dir: Path) -> dict:
         """Capture only the files registration may create or rewrite."""
         backup_dir = Path(tempfile.mkdtemp(prefix="pinky-agent-registration-"))
@@ -8908,7 +9006,7 @@ npm run build</pre>
             file_targets = {}
             if root_existed:
                 for rel in registration_managed_files:
-                    source = resolve_agent_path(agent_name, work_dir, rel)
+                    source = _registration_managed_path(agent_name, work_dir, rel)
                     file_targets[rel] = source
                     existed = _path_node_exists(source)
                     files_existed[rel] = existed
@@ -8919,7 +9017,7 @@ npm run build</pre>
                     rel: False for rel in registration_managed_files
                 }
                 file_targets = {
-                    rel: resolve_agent_path(agent_name, work_dir, rel)
+                    rel: _registration_managed_path(agent_name, work_dir, rel)
                     for rel in registration_managed_files
                 }
             return {
@@ -11616,7 +11714,9 @@ npm run build</pre>
         if not agents.delete_mcp_server(name, server_name):
             raise HTTPException(404, f"MCP server '{server_name}' not found")
         work_dir = Path(agent.working_dir).resolve() if agent.working_dir else Path(".")
-        _write_mcp_json(work_dir, name, agent_registry=agents, skill_store=skills)
+        _write_mcp_json(
+            work_dir, name, agent_registry=agents, skill_store=skills, drop={server_name},
+        )
         return {"deleted": True, "server_name": server_name}
 
     @app.post("/agents/{name}/mcp-servers/{server_name}/toggle")
