@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from contextlib import suppress
 from pathlib import Path
 
 from pinky_daemon.store_catalog import (
@@ -505,10 +506,8 @@ class AgentComms:
             )
         except BaseException:
             if dest_path is not None:
-                try:
+                with suppress(FileNotFoundError):
                     os.unlink(dest_path)
-                except FileNotFoundError:
-                    pass
             raise
         finally:
             try:
