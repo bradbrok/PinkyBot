@@ -105,10 +105,16 @@ def test_existing_timestamp_destination_is_never_overwritten(transfer_store, mon
     prefixed.write_bytes(b"protected transfer")
     monkeypatch.setattr(agent_comms.time, "time", lambda: 1700000000)
     error = None
+    message = None
     try:
-        comms.send_file("sender", "recipient", str(source))
+        message = comms.send_file("sender", "recipient", str(source))
     except FileExistsError as caught:
         error = caught
-    assert isinstance(error, FileExistsError)
+    assert error is None
+    assert message is not None
+    destination = Path(message.metadata["file_path"])
+    assert destination.name == "1700000000_1_" + source.name
+    assert destination.read_bytes() == source.read_bytes()
+    assert (recipient / source.name).read_bytes() == b"original transfer"
     assert prefixed.read_bytes() == b"protected transfer"
-    assert comms.get_all_messages()[1] == 0
+    assert comms.get_all_messages()[1] == 1
