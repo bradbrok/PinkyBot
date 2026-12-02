@@ -66,7 +66,11 @@ from starlette._utils import get_route_path
 from pinky_daemon import deploy_guard, runtime_model_catalog, slack_readback
 from pinky_daemon import schedule_fire_trace as _schedule_fire_trace
 from pinky_daemon.activity_store import ActivityStore
-from pinky_daemon.agent_comms import AgentComms
+from pinky_daemon.agent_comms import (
+    AgentComms,
+    FileTransferSizeError,
+    FileTransferSourceError,
+)
 from pinky_daemon.agent_registry import (
     Agent,
     AgentAlreadyExistsError,
@@ -13624,9 +13628,21 @@ npm run build</pre>
             raise HTTPException(
                 413, f"File exceeds the transfer limit of {MAX_FILE_TRANSFER_BYTES} bytes",
             )
-        msg = await asyncio.to_thread(
-            comms.send_file, sender, name, source, description=req.description,
-        )
+        try:
+            msg = await asyncio.to_thread(
+                comms.send_file, sender, name, source, description=req.description,
+                max_bytes=MAX_FILE_TRANSFER_BYTES,
+            )
+        except FileTransferSourceError as exc:
+            raise HTTPException(400, "file_path must be a regular file") from exc
+        except FileTransferSizeError as exc:
+            raise HTTPException(
+                413, f"File exceeds the transfer limit of {MAX_FILE_TRANSFER_BYTES} bytes",
+            ) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Source file not found") from exc
+        except FileExistsError as exc:
+            raise HTTPException(409, "No transfer filename is available; retry the transfer") from exc
         metadata = msg.metadata
         _log(
             f"api: agent file transfer {sender} -> {name}: "

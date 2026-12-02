@@ -13,10 +13,11 @@ authorization, but it is never exposed as a delivery inbox.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
-import shutil
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -29,6 +30,14 @@ from pinky_daemon.store_catalog import (
     open_store_connection,
     store_connection_policy,
 )
+
+
+class FileTransferSourceError(ValueError):
+    """The opened source is not a regular file."""
+
+
+class FileTransferSizeError(ValueError):
+    """The opened source or copied bytes exceed the transfer limit."""
 
 
 @dataclass
@@ -386,6 +395,7 @@ class AgentComms:
         file_path: str,
         *,
         description: str = "",
+        max_bytes: int | None = None,
     ) -> AgentMessage:
         """Send a file to another agent.
 
@@ -397,63 +407,115 @@ class AgentComms:
             to_session: Recipient session ID (or group name, or "*").
             file_path: Absolute path to the file to send.
             description: Optional description of the file.
+            max_bytes: Maximum bytes to copy, or None for no size limit.
         """
-        if not os.path.isfile(file_path):
-            raise FileNotFoundError(f"Source file does not exist: {file_path}")
-
-        if (
-            not to_session
-            or to_session in (".", "..")
-            or os.path.basename(to_session) != to_session
-        ):
-            raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
-
-        filename = os.path.basename(file_path)
-        dest_root = os.path.realpath(self._transfers_root)
-        dest_dir = os.path.realpath(os.path.join(dest_root, to_session))
-        if os.path.dirname(dest_dir) != dest_root:
-            raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
-        os.makedirs(dest_root, mode=0o700, exist_ok=True)
-        os.chmod(dest_root, 0o700)
-        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
-        os.chmod(dest_dir, 0o700)
-
-        dest_path = os.path.join(dest_dir, filename)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
         try:
-            descriptor = os.open(dest_path, flags, 0o600)
-        except FileExistsError:
-            # Prefix with timestamp to avoid collisions
-            ts_prefix = str(int(time.time()))
-            filename = f"{ts_prefix}_{filename}"
-            dest_path = os.path.join(dest_dir, filename)
-            descriptor = os.open(dest_path, flags, 0o600)
+            source_descriptor = os.open(
+                file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FileTransferSourceError("file_path must be a regular file") from exc
+            raise
 
-        with os.fdopen(descriptor, "wb") as destination, open(file_path, "rb") as source:
-            os.fchmod(destination.fileno(), 0o600)
-            shutil.copyfileobj(source, destination)
-        abs_dest_path = os.path.abspath(dest_path)
-        file_size = os.path.getsize(abs_dest_path)
+        destination_descriptor = None
+        dest_path = None
+        try:
+            source_info = os.fstat(source_descriptor)
+            if not stat.S_ISREG(source_info.st_mode):
+                raise FileTransferSourceError("file_path must be a regular file")
+            if max_bytes is not None and source_info.st_size > max_bytes:
+                raise FileTransferSizeError(f"File exceeds the transfer limit of {max_bytes} bytes")
+            if (
+                not to_session
+                or to_session in (".", "..")
+                or os.path.basename(to_session) != to_session
+            ):
+                raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
 
-        metadata = {
-            "type": "file_transfer",
-            "file_name": filename,
-            "file_path": abs_dest_path,
-            "file_size": file_size,
-            "original_path": file_path,
-        }
+            original_name = os.path.basename(file_path)
+            dest_root = os.path.realpath(self._transfers_root)
+            dest_dir = os.path.realpath(os.path.join(dest_root, to_session))
+            if os.path.dirname(dest_dir) != dest_root:
+                raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
+            os.makedirs(dest_root, mode=0o700, exist_ok=True)
+            os.chmod(dest_root, 0o700)
+            os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+            os.chmod(dest_dir, 0o700)
 
-        content = f"📎 File from {from_session}: {filename}"
-        if description:
-            content += f"\n{description}"
-        content += f"\nSaved to: {abs_dest_path}"
+            prefix = None
+            for attempt in range(100):
+                if attempt == 0:
+                    filename = original_name
+                elif attempt == 1:
+                    prefix = str(int(time.time()))
+                    filename = f"{prefix}_{original_name}"
+                else:
+                    filename = f"{prefix}_{attempt - 1}_{original_name}"
+                candidate = os.path.join(dest_dir, filename)
+                try:
+                    destination_descriptor = os.open(
+                        candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                    )
+                except FileExistsError:
+                    continue
+                dest_path = candidate
+                break
+            else:
+                raise FileExistsError("No transfer filename is available")
 
-        return self.send(
-            from_session=from_session,
-            to_session=to_session,
-            content=content,
-            metadata=metadata,
-        )
+            copied = 0
+            with os.fdopen(source_descriptor, "rb", buffering=0, closefd=False) as source:
+                with os.fdopen(destination_descriptor, "wb") as destination:
+                    destination_descriptor = None
+                    os.fchmod(destination.fileno(), 0o600)
+                    while True:
+                        size = 64 * 1024
+                        if max_bytes is not None:
+                            size = min(size, max_bytes + 1 - copied)
+                        block = source.read(size)
+                        if not block:
+                            break
+                        copied += len(block)
+                        if max_bytes is not None and copied > max_bytes:
+                            raise FileTransferSizeError(
+                                f"File exceeds the transfer limit of {max_bytes} bytes"
+                            )
+                        destination.write(block)
+
+            abs_dest_path = os.path.abspath(dest_path)
+            metadata = {
+                "type": "file_transfer",
+                "file_name": filename,
+                "file_path": abs_dest_path,
+                "file_size": copied,
+                "original_path": file_path,
+            }
+            content = f"📎 File from {from_session}: {filename}"
+            if description:
+                content += f"\n{description}"
+            content += f"\nSaved to: {abs_dest_path}"
+            return self.send(
+                from_session=from_session,
+                to_session=to_session,
+                content=content,
+                metadata=metadata,
+            )
+        except BaseException:
+            if dest_path is not None:
+                try:
+                    os.unlink(dest_path)
+                except FileNotFoundError:
+                    pass
+            raise
+        finally:
+            try:
+                if destination_descriptor is not None:
+                    os.close(destination_descriptor)
+            finally:
+                os.close(source_descriptor)
 
     # ── Receive ──────────────────────────────────────────────
 
