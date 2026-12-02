@@ -21,8 +21,8 @@ import stat
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pinky_daemon.store_catalog import (
