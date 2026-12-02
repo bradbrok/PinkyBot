@@ -389,7 +389,7 @@ class AgentComms:
     ) -> AgentMessage:
         """Send a file to another agent.
 
-        Copies the file to a shared transfer directory and sends a message
+        Copies the file to a private transfer directory and sends a message
         with the file path in metadata.
 
         Args:
@@ -413,16 +413,25 @@ class AgentComms:
         dest_dir = os.path.realpath(os.path.join(dest_root, to_session))
         if os.path.dirname(dest_dir) != dest_root:
             raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
-        os.makedirs(dest_dir, exist_ok=True)
+        os.makedirs(dest_root, mode=0o700, exist_ok=True)
+        os.chmod(dest_root, 0o700)
+        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+        os.chmod(dest_dir, 0o700)
 
         dest_path = os.path.join(dest_dir, filename)
-        if os.path.exists(dest_path):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        try:
+            descriptor = os.open(dest_path, flags, 0o600)
+        except FileExistsError:
             # Prefix with timestamp to avoid collisions
             ts_prefix = str(int(time.time()))
             filename = f"{ts_prefix}_{filename}"
             dest_path = os.path.join(dest_dir, filename)
+            descriptor = os.open(dest_path, flags, 0o600)
 
-        shutil.copy2(file_path, dest_path)
+        with os.fdopen(descriptor, "wb") as destination, open(file_path, "rb") as source:
+            os.fchmod(destination.fileno(), 0o600)
+            shutil.copyfileobj(source, destination)
         abs_dest_path = os.path.abspath(dest_path)
         file_size = os.path.getsize(abs_dest_path)
 

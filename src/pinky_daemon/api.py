@@ -13608,7 +13608,8 @@ npm run build</pre>
         if recipient.isolated and recipient.isolation_mode in {"unix_user", "container"}:
             raise HTTPException(
                 409,
-                f"{recipient.isolation_mode} recipients cannot read the daemon transfers directory",
+                f"file transfer is unavailable for {recipient.isolation_mode} recipients: "
+                "daemon transfers are not shared with this runtime",
             )
         if not os.path.isabs(req.file_path):
             raise HTTPException(400, "file_path must be an absolute path")
