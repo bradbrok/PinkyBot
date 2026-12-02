@@ -245,8 +245,10 @@ def test_recipient_without_a_shared_transfer_directory_is_refused(transfer_api, 
     h.d.agents.update("dreamer", isolated=True, isolation_mode=mode)
     response = h.post(file_path="relative.bin")
     assert response.status_code == 409, response.text
-    assert mode in response.json()["detail"]
-    assert "transfers" in response.json()["detail"]
+    assert response.json()["detail"] == (
+        f"file transfer is unavailable for {mode} recipients: "
+        "daemon transfers are not shared with this runtime"
+    )
     assert h.d.app.state.comms.get_all_messages()[1] == 0
     h.delivery.assert_not_awaited()
 
