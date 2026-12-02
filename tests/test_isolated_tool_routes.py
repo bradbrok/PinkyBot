@@ -256,9 +256,7 @@ DIRECT_TOOLS = {
     ("self", "export_research_pdf"): (("GET", "/research/{topic_id}/export"),),
     **{("memory", name): () for name in MEMORY_NAMES},
 }
-EXPECTED_UNRESOLVED = {
-    ("self", "send_file_to_agent", "POST", "/agents/caller/file"),
-}
+EXPECTED_UNRESOLVED = set()
 OWNERSHIP_ERROR = {"error": "isolated agent may only modify its own tasks"}
 SUMMARY = (
     "A substantive completion summary with enough detail to trigger the shared knowledge writer."
@@ -556,6 +554,10 @@ async def test_capture_walk_classifies_every_registered_tool(daemon, tool_captur
             resolved.add((method, template))
             if method not in {"GET", "HEAD", "OPTIONS"}:
                 mutations.add((method, template))
+        if (mount, name) == ("self", "send_file_to_agent"):
+            route = ("POST", "/agents/{name}/file")
+            assert mutations == {route}
+            assert route not in policy.ISOLATED_MUTATION_ALLOW
         if (mount, name) in actual_table:
             assert mutations == set(actual_table[mount, name]), (mount, name, mutations)
         else:
