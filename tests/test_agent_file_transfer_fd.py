@@ -13,6 +13,8 @@ from pinky_daemon.agent_comms import AgentComms
 from tests.isolated_policy_support import daemon as daemon
 from tests.test_agent_file_transfer_api import transfer_api as transfer_api
 
+pytestmark = pytest.mark.real_auth
+
 
 @pytest.fixture
 def transfer_store(tmp_path):
