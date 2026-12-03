@@ -240,3 +240,28 @@ def test_ninety_nine_candidates_allow_the_final_suffix(transfer_api, monkeypatch
     assert {name: (directory / name).read_bytes() for name in previous} == previous
     assert {path.name for path in directory.iterdir()} == set(candidates)
     assert h.d.app.state.comms.get_all_messages()[1] == 1
+
+
+@pytest.mark.parametrize("stage,code", [("chmod", errno.ENOENT), ("store", errno.EEXIST)],
+                         ids=["missing-destination", "store-conflict"])
+def test_operational_path_errors_remain_server_errors(transfer_api, monkeypatch, stage, code):
+    h = transfer_api
+    comms = h.d.app.state.comms
+
+    def fail(*args, **kwargs):
+        raise OSError(code, "synthetic operational path error")
+
+    if stage == "store":
+        monkeypatch.setattr(comms, "send", fail)
+    else:
+        chmod = os.chmod
+
+        def fail_directory(path, *args, **kwargs):
+            if os.fspath(path) == str(comms._transfers_root):
+                fail()
+            return chmod(path, *args, **kwargs)
+
+        monkeypatch.setattr(agent_comms.os, "chmod", fail_directory)
+    response = post_without_server_exceptions(h)
+    assert response.status_code == 500, response.text
+    assert_no_transfer(h)
