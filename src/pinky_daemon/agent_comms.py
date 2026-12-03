@@ -55,7 +55,11 @@ class FileTransferSourceError(ValueError):
         return None
 
 
-class FileTransferDestinationError(ValueError):
+class FileTransferSourceMissingError(FileNotFoundError):
+    """The requested source was missing when it was opened."""
+
+
+class FileTransferDestinationError(FileExistsError):
     """The named recipient does not have a plain transfer directory."""
 
 
@@ -438,8 +442,8 @@ class AgentComms:
             source_descriptor = os.open(
                 file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
             )
-        except FileNotFoundError:
-            raise
+        except FileNotFoundError as exc:
+            raise FileTransferSourceMissingError(exc.errno, exc.strerror, exc.filename) from exc
         except (OSError, ValueError) as exc:
             refusal = FileTransferSourceError.from_path_error(exc)
             if refusal is not None:
@@ -499,7 +503,9 @@ class AgentComms:
                 dest_path = candidate
                 break
             else:
-                raise FileExistsError("No transfer filename is available")
+                raise FileTransferDestinationError(
+                    "No transfer filename is available; retry the transfer"
+                )
 
             copied = 0
             with os.fdopen(source_descriptor, "rb", buffering=0, closefd=False) as source:

@@ -71,6 +71,7 @@ from pinky_daemon.agent_comms import (
     FileTransferDestinationError,
     FileTransferSizeError,
     FileTransferSourceError,
+    FileTransferSourceMissingError,
 )
 from pinky_daemon.agent_registry import (
     Agent,
@@ -13645,10 +13646,8 @@ npm run build</pre>
             raise HTTPException(
                 413, f"File exceeds the transfer limit of {MAX_FILE_TRANSFER_BYTES} bytes",
             ) from exc
-        except FileNotFoundError as exc:
+        except FileTransferSourceMissingError as exc:
             raise HTTPException(404, "Source file not found") from exc
-        except FileExistsError as exc:
-            raise HTTPException(409, "No transfer filename is available; retry the transfer") from exc
         metadata = msg.metadata
         _log(
             f"api: agent file transfer {sender} -> {name}: "
