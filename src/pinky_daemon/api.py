@@ -68,6 +68,7 @@ from pinky_daemon import schedule_fire_trace as _schedule_fire_trace
 from pinky_daemon.activity_store import ActivityStore
 from pinky_daemon.agent_comms import (
     AgentComms,
+    FileTransferDestinationError,
     FileTransferSizeError,
     FileTransferSourceError,
 )
@@ -13617,11 +13618,14 @@ npm run build</pre>
             )
         if not os.path.isabs(req.file_path):
             raise HTTPException(400, "file_path must be an absolute path")
-        source = os.path.realpath(req.file_path)
         try:
+            source = os.path.realpath(req.file_path)
             source_stat = os.stat(source)
-        except FileNotFoundError as exc:
-            raise HTTPException(404, "Source file not found") from exc
+        except (OSError, ValueError) as exc:
+            refusal = FileTransferSourceError.from_path_error(exc)
+            if refusal is None:
+                raise
+            raise HTTPException(refusal.status_code, str(refusal)) from exc
         if not stat.S_ISREG(source_stat.st_mode):
             raise HTTPException(400, "file_path must be a regular file")
         if source_stat.st_size > MAX_FILE_TRANSFER_BYTES:
@@ -13634,7 +13638,9 @@ npm run build</pre>
                 max_bytes=MAX_FILE_TRANSFER_BYTES,
             )
         except FileTransferSourceError as exc:
-            raise HTTPException(400, "file_path must be a regular file") from exc
+            raise HTTPException(exc.status_code, str(exc)) from exc
+        except FileTransferDestinationError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except FileTransferSizeError as exc:
             raise HTTPException(
                 413, f"File exceeds the transfer limit of {MAX_FILE_TRANSFER_BYTES} bytes",

@@ -34,7 +34,29 @@ from pinky_daemon.store_catalog import (
 
 
 class FileTransferSourceError(ValueError):
-    """The opened source is not a regular file."""
+    """The requested source cannot be used for a file transfer."""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+    @classmethod
+    def from_path_error(cls, error: OSError | ValueError) -> FileTransferSourceError | None:
+        if isinstance(error, ValueError):
+            return cls("Invalid source file path")
+        if error.errno in {errno.EACCES, errno.EPERM}:
+            return cls("Source file is not readable", 403)
+        if error.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return cls("Source file not found", 404)
+        if error.errno == errno.ELOOP:
+            return cls("file_path must be a regular file")
+        if error.errno == errno.ENAMETOOLONG:
+            return cls("Invalid source file path")
+        return None
+
+
+class FileTransferDestinationError(ValueError):
+    """The named recipient does not have a plain transfer directory."""
 
 
 class FileTransferSizeError(ValueError):
@@ -416,9 +438,12 @@ class AgentComms:
             source_descriptor = os.open(
                 file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
             )
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise FileTransferSourceError("file_path must be a regular file") from exc
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError) as exc:
+            refusal = FileTransferSourceError.from_path_error(exc)
+            if refusal is not None:
+                raise refusal from exc
             raise
 
         destination_descriptor = None
@@ -438,7 +463,17 @@ class AgentComms:
 
             original_name = os.path.basename(file_path)
             dest_root = os.path.realpath(self._transfers_root)
-            dest_dir = os.path.realpath(os.path.join(dest_root, to_session))
+            recipient_entry = os.path.join(dest_root, to_session)
+            try:
+                recipient_info = os.lstat(recipient_entry)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(recipient_info.st_mode):
+                    raise FileTransferDestinationError(
+                        "File transfer recipient must be a plain directory"
+                    )
+            dest_dir = os.path.realpath(recipient_entry)
             if os.path.dirname(dest_dir) != dest_root:
                 raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
             os.makedirs(dest_root, mode=0o700, exist_ok=True)
@@ -486,6 +521,10 @@ class AgentComms:
                             )
                         destination.write(block)
 
+            owned_source = source_descriptor
+            source_descriptor = None
+            os.close(owned_source)
+
             abs_dest_path = os.path.abspath(dest_path)
             metadata = {
                 "type": "file_transfer",
@@ -514,7 +553,8 @@ class AgentComms:
                 if destination_descriptor is not None:
                     os.close(destination_descriptor)
             finally:
-                os.close(source_descriptor)
+                if source_descriptor is not None:
+                    os.close(source_descriptor)
 
     # ── Receive ──────────────────────────────────────────────
 
