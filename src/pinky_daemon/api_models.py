@@ -608,6 +608,14 @@ class ForceRestartAgentRequest(BaseModel):
     min_heartbeat_age_sec: int = Field(default=600, ge=0)
 
 
+class AgentFileTransferRequest(BaseModel):
+    """Transfer a file and notify its recipient."""
+
+    from_agent: str
+    file_path: str
+    description: str = ""
+
+
 class AgentMessageRequest(BaseModel):
     """Send a message from one agent to another."""
 

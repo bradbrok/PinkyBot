@@ -66,7 +66,13 @@ from starlette._utils import get_route_path
 from pinky_daemon import deploy_guard, runtime_model_catalog, slack_readback
 from pinky_daemon import schedule_fire_trace as _schedule_fire_trace
 from pinky_daemon.activity_store import ActivityStore
-from pinky_daemon.agent_comms import AgentComms
+from pinky_daemon.agent_comms import (
+    AgentComms,
+    FileTransferDestinationError,
+    FileTransferSizeError,
+    FileTransferSourceError,
+    FileTransferSourceMissingError,
+)
 from pinky_daemon.agent_registry import (
     Agent,
     AgentAlreadyExistsError,
@@ -90,6 +96,7 @@ from pinky_daemon.api_models import (
     AddDirectiveRequest,
     AddMcpServerRequest,
     AddScheduleRequest,
+    AgentFileTransferRequest,
     AgentMessageRequest,
     AgentStatusRequest,
     ApproveUserRequest,
@@ -328,6 +335,7 @@ from pinky_outreach.telegram import TelegramError
 SHARED_MCP_ENABLED = os.environ.get("PINKY_SHARED_MCP", "0") == "1"
 
 ABANDONED_PASTE_OWED_WINDOW_SECONDS = 24 * 60 * 60
+MAX_FILE_TRANSFER_BYTES = 50 * 1024 * 1024
 
 _RESPONSE_SENT_HANDOFF_SCOPE_KEY = "pinky.response_sent_handoff"
 
@@ -13585,6 +13593,92 @@ npm run build</pre>
             # Runtime effort last reported by hooks ($CLAUDE_EFFORT) — the
             # REPL's actual level, empty until the first tool call fires.
             "live_effort": getattr(ss, "last_reported_effort", "") or None,
+        }
+
+    @app.post("/agents/{name}/file")
+    async def send_agent_file_direct(
+        name: str, req: AgentFileTransferRequest, request: Request
+    ):
+        """Copy a regular file and deliver the recorded transfer notification."""
+        name = _agent_name_or_400(name)
+        if (hold := _storage_hold_for(name)) and hold["held"]:
+            raise _storage_hold_error(hold)
+        recipient = agents.get(name)
+        if not recipient:
+            raise HTTPException(404, f"Agent '{name}' not found")
+        sender = _agent_name_or_400(req.from_agent)
+        _deny_isolated_cross_actor(request, sender)
+        caller = getattr(request.state, "internal_caller", "")
+        if caller and isolation_flag(agents, caller) is not False:
+            raise HTTPException(403, "file transfer is not available to isolated agents")
+        if recipient.isolated and recipient.isolation_mode in {"unix_user", "container"}:
+            raise HTTPException(
+                409,
+                f"file transfer is unavailable for {recipient.isolation_mode} recipients: "
+                "daemon transfers are not shared with this runtime",
+            )
+        if not os.path.isabs(req.file_path):
+            raise HTTPException(400, "file_path must be an absolute path")
+        try:
+            source = os.path.realpath(req.file_path)
+            source_stat = os.stat(source)
+        except (OSError, ValueError) as exc:
+            refusal = FileTransferSourceError.from_path_error(exc)
+            if refusal is None:
+                raise
+            raise HTTPException(refusal.status_code, str(refusal)) from exc
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise HTTPException(400, "file_path must be a regular file")
+        if source_stat.st_size > MAX_FILE_TRANSFER_BYTES:
+            raise HTTPException(
+                413, f"File exceeds the transfer limit of {MAX_FILE_TRANSFER_BYTES} bytes",
+            )
+        try:
+            msg = await asyncio.to_thread(
+                comms.send_file, sender, name, source, description=req.description,
+                max_bytes=MAX_FILE_TRANSFER_BYTES,
+            )
+        except FileTransferSourceError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+        except FileTransferDestinationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except FileTransferSizeError as exc:
+            raise HTTPException(
+                413, f"File exceeds the transfer limit of {MAX_FILE_TRANSFER_BYTES} bytes",
+            ) from exc
+        except FileTransferSourceMissingError as exc:
+            raise HTTPException(404, "Source file not found") from exc
+        metadata = msg.metadata
+        _log(
+            f"api: agent file transfer {sender} -> {name}: "
+            f"{_storage_log_value(metadata['file_name'])} ({metadata['file_size']} bytes)"
+        )
+        delivered, confirmed = await broker.inject_agent_message(sender, name, msg.content)
+        if not delivered:
+            _log(
+                f"api: agent file transfer {sender} -> {name} "
+                "not live-delivered, ensuring session"
+            )
+            try:
+                streaming = await _ensure_streaming_session(name, label="main")
+                if streaming and streaming.state == TransportSessionState.CONNECTED:
+                    delivered, confirmed = await broker.inject_agent_message(
+                        sender, name, msg.content,
+                    )
+                    if delivered:
+                        _log(f"api: agent file transfer delivered after auto-wake {name}")
+            except Exception as exc:
+                _log(f"api: auto-wake failed for {name}: {exc}")
+        return {
+            "sent": True,
+            "to": name,
+            "from": sender,
+            "file_name": metadata["file_name"],
+            "transferred_path": metadata["file_path"],
+            "file_size": metadata["file_size"],
+            "message_id": msg.id,
+            "delivered": delivered,
+            "confirmed": confirmed,
         }
 
     @app.post("/agents/{name}/message")
