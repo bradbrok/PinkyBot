@@ -467,12 +467,11 @@ class AgentComms:
             try:
                 recipient_info = os.lstat(recipient_entry)
             except FileNotFoundError:
-                pass
-            else:
-                if not stat.S_ISDIR(recipient_info.st_mode):
-                    raise FileTransferDestinationError(
-                        "File transfer recipient must be a plain directory"
-                    )
+                recipient_info = None
+            if recipient_info is not None and not stat.S_ISDIR(recipient_info.st_mode):
+                raise FileTransferDestinationError(
+                    "File transfer recipient must be a plain directory"
+                )
             dest_dir = os.path.realpath(recipient_entry)
             if os.path.dirname(dest_dir) != dest_root:
                 raise ValueError(f"Invalid file transfer recipient: {to_session!r}")
