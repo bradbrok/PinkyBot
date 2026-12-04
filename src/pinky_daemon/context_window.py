@@ -31,6 +31,7 @@ import os
 import sys
 
 DEFAULT_CONTEXT_WINDOW = 200_000
+CLAUDE_1M_WINDOW_TOKENS = 1_000_000
 
 
 def _log(msg: str) -> None:

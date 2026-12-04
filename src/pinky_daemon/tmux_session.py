@@ -2693,6 +2693,7 @@ class TmuxSession(TransportReplacementMixin):
         # first-bind window above is open. Retain it across relaunches; a
         # legitimate daemon relaunch re-arms the window in ``_start_tailer``.
         self._bound_transcript_session_id: str = ""
+        self._low_auto_compaction_session: str | None = None
 
         # Issue #565 — handle to the delayed first-bind recovery task
         # scheduled from ``_start_tailer``. Cancelled in ``_stop_tailer``
@@ -6229,7 +6230,9 @@ class TmuxSession(TransportReplacementMixin):
         except Exception:
             big = False
         if big:
-            return 1_000_000
+            from pinky_daemon.context_window import CLAUDE_1M_WINDOW_TOKENS
+
+            return CLAUDE_1M_WINDOW_TOKENS
         # #531: non-1M models default to 200k UNLESS listed in
         # MODEL_CONTEXT_SIZES (single source of truth, shared with the
         # legacy Session gauge). Codex models have no harness-reported
@@ -6649,6 +6652,8 @@ class TmuxSession(TransportReplacementMixin):
             "categories": categories,
             "mcpTools": [],
             "mcp_tools": [],
+            "auto_compact_degraded": self._low_auto_compaction_session
+            == (self._bound_transcript_session_id or self.id),
         }
 
     def _on_transcript_usage(self, usage: dict) -> None:
@@ -11255,6 +11260,35 @@ class TmuxSession(TransportReplacementMixin):
         if self._wake_context_reload_guard is guard:
             self._wake_context_reload_guard = None
 
+    def _observe_compaction(self, entry: dict) -> None:
+        """Report an automatic compaction that bypassed the restart threshold."""
+        from pinky_daemon.streaming_session import is_1m_model
+
+        if (
+            entry.get("subtype") != "compact_boundary"
+            or self._ANALYTICS_PROVIDER != "anthropic"
+            or not (self._config.model or "").startswith("claude-")
+            or not is_1m_model(self._config.model)
+        ):
+            return
+        metadata = entry.get("compactMetadata")
+        if not isinstance(metadata, dict) or metadata.get("trigger") != "auto":
+            return
+        pre_tokens = metadata.get("preTokens")
+        if type(pre_tokens) is not int or pre_tokens < 0:
+            return
+        threshold = round(
+            self._max_tokens_for_model() * self._effective_restart_threshold_pct() / 100
+        )
+        session = self._bound_transcript_session_id or self.id
+        if pre_tokens >= threshold or self._low_auto_compaction_session == session:
+            return
+        self._low_auto_compaction_session = session
+        _log(
+            f"tmux[{self.agent_name}]: WARNING automatic compaction preceded restart: "
+            f"preTokens={pre_tokens} restartThreshold={threshold}"
+        )
+
     def _on_transcript_entry(
         self,
         entry: dict,
@@ -11264,6 +11298,8 @@ class TmuxSession(TransportReplacementMixin):
     ) -> None:
         """Consume transcript evidence strong enough for exact-turn receipts."""
         entry_type = entry.get("type")
+        if entry_type == "system":
+            self._observe_compaction(entry)
         if entry_type == "queue-operation":
             operation = entry.get("operation")
             if operation == "enqueue":
