@@ -2694,6 +2694,7 @@ class TmuxSession(TransportReplacementMixin):
         # legitimate daemon relaunch re-arms the window in ``_start_tailer``.
         self._bound_transcript_session_id: str = ""
         self._low_auto_compaction_session: str | None = None
+        self._low_auto_compaction_transcript_id: str | None = None
 
         # Issue #565 — handle to the delayed first-bind recovery task
         # scheduled from ``_start_tailer``. Cancelled in ``_stop_tailer``
@@ -5981,6 +5982,12 @@ class TmuxSession(TransportReplacementMixin):
 
         if self._set_transcript_path_internal(path) is False:
             return False
+        if (
+            not bound_session_id
+            and self._low_auto_compaction_session == self.id
+            and self._low_auto_compaction_transcript_id == requested_session_id
+        ):
+            self._low_auto_compaction_session = requested_session_id
         self._bound_transcript_session_id = requested_session_id
         if not self._session_ready_event.is_set():
             self._session_ready_event.set()
@@ -11284,6 +11291,10 @@ class TmuxSession(TransportReplacementMixin):
         if pre_tokens >= threshold or self._low_auto_compaction_session == session:
             return
         self._low_auto_compaction_session = session
+        transcript_id = entry.get("sessionId")
+        self._low_auto_compaction_transcript_id = (
+            transcript_id if isinstance(transcript_id, str) else None
+        )
         _log(
             f"tmux[{self.agent_name}]: WARNING automatic compaction preceded restart: "
             f"preTokens={pre_tokens} restartThreshold={threshold}"

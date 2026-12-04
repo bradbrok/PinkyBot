@@ -13523,6 +13523,7 @@ npm run build</pre>
                 "percentage": ctx.get("percentage", 0),
                 "categories": ctx.get("categories", []),
                 "mcp_tools": ctx.get("mcp_tools", []),
+                "auto_compact_degraded": ctx.get("auto_compact_degraded", False),
             }
 
         return {

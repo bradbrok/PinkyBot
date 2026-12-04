@@ -20,7 +20,12 @@ def sync_compaction_window(settings: dict, *, model: str, runtime: str) -> bool:
 
     target = (
         strip_tier(model)
-        if runtime == "claude_sdk" and model.startswith("claude-") and is_1m_model(model)
+        if (
+            _WINDOW not in settings
+            and runtime == "claude_sdk"
+            and model.startswith("claude-")
+            and is_1m_model(model)
+        )
         else None
     )
     models = settings.get("modelSettings", {})
