@@ -226,3 +226,24 @@ async def test_sdk_options_keep_project_settings_loading(tmp_path, monkeypatch):
     )._build_command()
     source_flags = [arg for arg in command if arg.startswith("--setting-sources=")]
     assert not source_flags or "project" in source_flags[0].split("=", 1)[1].split(",")
+
+
+def test_local_provider_override_removes_the_old_managed_pin(registered):
+    registry, path = registered
+    registry.ensure_workspace_hooks("sample")
+    registry.update("sample", provider_model="external-model")
+    registry.ensure_workspace_hooks("sample")
+    assert "autoCompactWindow" not in model_entry(path)
+
+
+def test_prelaunch_resolved_model_controls_the_pin(registered):
+    registry, path = registered
+    registry.update("sample", model="claude-haiku-4-5")
+    registry.ensure_workspace_hooks("sample")
+    error = None
+    try:
+        registry.ensure_workspace_hooks("sample", model=MODEL)
+    except TypeError as exc:
+        error = str(exc)
+    assert error is None, error
+    assert model_entry(path).get("autoCompactWindow") == 1_000_000
