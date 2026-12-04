@@ -2646,7 +2646,7 @@ class AgentRegistry:
 
     # ── Workspace Init ─────────────────────────────────────
 
-    def ensure_workspace_hooks(self, agent_name: str) -> None:
+    def ensure_workspace_hooks(self, agent_name: str, *, model: str | None = None) -> None:
         """Re-run hook setup for an existing agent's workspace.
 
         Idempotent. Use to install new hooks (e.g. ``hook_verify_effort.py``
@@ -2661,7 +2661,11 @@ class AgentRegistry:
         if not work_dir.exists():
             return
         try:
-            self._setup_hooks(work_dir, agent_name, model=agent.model, runtime=agent.runtime)
+            self._setup_hooks(
+                work_dir, agent_name,
+                model=(agent.provider_model or agent.model) if model is None else model,
+                runtime=agent.runtime,
+            )
         except Exception as e:  # pragma: no cover — defensive
             _log(f"agent_registry: ensure_workspace_hooks({agent_name}) failed: {e}")
 
@@ -3541,7 +3545,7 @@ except Exception as exc:
                 agent = self.get(name)
                 self._init_workspace(
                     work_dir, agent_name=name,
-                    model=agent.model if agent else "",
+                    model=(agent.provider_model or agent.model) if agent else "",
                     runtime=agent.runtime if agent else "claude_sdk",
                 )
                 self._db.commit()
@@ -3594,7 +3598,8 @@ except Exception as exc:
             if str(root) != existing.working_dir:
                 self._init_workspace(
                     root, agent_name=name,
-                    model=update_kwargs.get("model", existing.model),
+                    model=(update_kwargs.get("provider_model", existing.provider_model)
+                           or update_kwargs.get("model", existing.model)),
                     runtime=update_kwargs.get("runtime", existing.runtime),
                 )
 

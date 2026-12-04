@@ -5151,7 +5151,7 @@ def create_api(
         # .claude/settings.json before we spin up the session. No-op for
         # agents whose workspace already has it.
         try:
-            agents.ensure_workspace_hooks(agent_name)
+            agents.ensure_workspace_hooks(agent_name, model=effective_model)
         except Exception as e:
             _log(f"streaming-start: ensure_workspace_hooks({agent_name}) — {e}")
 
