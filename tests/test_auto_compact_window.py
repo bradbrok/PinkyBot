@@ -220,8 +220,9 @@ async def test_sdk_options_keep_project_settings_loading(tmp_path, monkeypatch):
     options = captured[0]
     assert options.cwd == str(tmp_path)
     assert options.setting_sources is None or "project" in options.setting_sources
+    options.cli_path = "/synthetic/claude"
     command = SubprocessCLITransport(
-        prompt="", options=options, cli_path="/synthetic/claude",
+        prompt="", options=options,
     )._build_command()
     source_flags = [arg for arg in command if arg.startswith("--setting-sources=")]
     assert not source_flags or "project" in source_flags[0].split("=", 1)[1].split(",")
