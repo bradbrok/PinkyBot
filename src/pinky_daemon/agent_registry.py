@@ -2646,7 +2646,7 @@ class AgentRegistry:
 
     # ── Workspace Init ─────────────────────────────────────
 
-    def ensure_workspace_hooks(self, agent_name: str) -> None:
+    def ensure_workspace_hooks(self, agent_name: str, *, model: str | None = None) -> None:
         """Re-run hook setup for an existing agent's workspace.
 
         Idempotent. Use to install new hooks (e.g. ``hook_verify_effort.py``
@@ -2661,12 +2661,18 @@ class AgentRegistry:
         if not work_dir.exists():
             return
         try:
-            self._setup_hooks(work_dir, agent_name)
+            self._setup_hooks(
+                work_dir, agent_name,
+                model=(agent.provider_model or agent.model) if model is None else model,
+                runtime=agent.runtime,
+            )
         except Exception as e:  # pragma: no cover — defensive
             _log(f"agent_registry: ensure_workspace_hooks({agent_name}) failed: {e}")
 
     @staticmethod
-    def _init_workspace(work_dir: Path, agent_name: str = "") -> None:
+    def _init_workspace(
+        work_dir: Path, agent_name: str = "", *, model: str = "", runtime: str = "claude_sdk",
+    ) -> None:
         """Create an agent workspace with default directory structure.
 
         Creates:
@@ -2697,7 +2703,7 @@ class AgentRegistry:
 
         # Set up Claude Code hooks for working/idle status
         if agent_name:
-            AgentRegistry._setup_hooks(work_dir, agent_name)
+            AgentRegistry._setup_hooks(work_dir, agent_name, model=model, runtime=runtime)
 
     @staticmethod
     def _write_hook_if_changed(
@@ -2731,7 +2737,9 @@ class AgentRegistry:
         _log(f"agent_registry: {verb} {hook_filename} for {agent_name}")
 
     @staticmethod
-    def _setup_hooks(work_dir: Path, agent_name: str) -> None:
+    def _setup_hooks(
+        work_dir: Path, agent_name: str, *, model: str = "", runtime: str = "claude_sdk",
+    ) -> None:
         """Generate Claude Code hooks for agent working/idle status reporting
         and (since #429) effort-drift verification.
 
@@ -2947,6 +2955,8 @@ except Exception as exc:
             tmux_post_tool_path=tmux_post_tool_path.resolve(),
             tmux_stop_failure_path=tmux_stop_failure_path.resolve(),
             agent_name=agent_name,
+            model=model,
+            runtime=runtime,
         )
 
     @staticmethod
@@ -2963,6 +2973,8 @@ except Exception as exc:
         tmux_post_tool_path: Path,
         tmux_stop_failure_path: Path,
         agent_name: str,
+        model: str = "",
+        runtime: str = "claude_sdk",
     ) -> None:
         """Idempotently ensure settings.json has all PinkyBot hooks wired up.
 
@@ -2974,6 +2986,8 @@ except Exception as exc:
           appearing in the command string.
         """
         import json as _json
+
+        from pinky_daemon.claude_model_settings import sync_compaction_window
 
         settings_path = resolve_agent_path(agent_name, agent_dir, settings_path)
         working_path = resolve_agent_path(agent_name, agent_dir, working_path)
@@ -3103,6 +3117,7 @@ except Exception as exc:
                     ],
                 }
             }
+            sync_compaction_window(settings, model=model, runtime=runtime)
             replace_agent_text(
                 agent_name,
                 agent_dir,
@@ -3124,7 +3139,7 @@ except Exception as exc:
             )
             return
 
-        changed = False
+        changed = sync_compaction_window(data, model=model, runtime=runtime)
         permissions = data.get("permissions")
         if not isinstance(permissions, dict):
             permissions = {}
@@ -3527,7 +3542,12 @@ except Exception as exc:
                 # Keep the insert transaction open so only the PRIMARY KEY
                 # winner reaches filesystem setup; rollback the row if setup
                 # itself fails.
-                self._init_workspace(work_dir, agent_name=name)
+                agent = self.get(name)
+                self._init_workspace(
+                    work_dir, agent_name=name,
+                    model=(agent.provider_model or agent.model) if agent else "",
+                    runtime=agent.runtime if agent else "claude_sdk",
+                )
                 self._db.commit()
             except sqlite3.IntegrityError as exc:
                 self._db.rollback()
@@ -3576,7 +3596,12 @@ except Exception as exc:
                 raise KeyError(f"Agent '{name}' not found")
             self._refuse_workspace_overlap(name, root)
             if str(root) != existing.working_dir:
-                self._init_workspace(root, agent_name=name)
+                self._init_workspace(
+                    root, agent_name=name,
+                    model=(update_kwargs.get("provider_model", existing.provider_model)
+                           or update_kwargs.get("model", existing.model)),
+                    runtime=update_kwargs.get("runtime", existing.runtime),
+                )
 
             # update() owns soul-guard and snapshot semantics. Suppress its
             # commit so those field mutations and the owner-root claim land in
