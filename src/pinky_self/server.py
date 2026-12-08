@@ -51,6 +51,14 @@ from pinky_daemon.skill_sections import (
     render_section,
 )
 
+# Claude Code saves an MCP tool result to a file (and shows the model only a short preview)
+# once it is longer than the tool's result-size limit, which defaults to 50,000 characters.
+# A tool can raise that limit (up to 500,000) by declaring this key in the _meta of its
+# tools/list definition; the same key on a call result is ignored. A skill body is
+# instructions the model must read in full, so load_skill declares a limit above the
+# largest skill text, keeping the whole skill inline.
+LOAD_SKILL_RESULT_META = {"anthropic/maxResultSizeChars": 200_000}
+
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
@@ -1863,7 +1871,7 @@ def create_server(
         except Exception:
             return 0
 
-    @mcp.tool()
+    @mcp.tool(meta=LOAD_SKILL_RESULT_META)
     def load_skill(skill_name: str, section: str = "") -> str:
         (
             "Load a skill's instructions. Usually returns the whole skill. If your agent has a "
