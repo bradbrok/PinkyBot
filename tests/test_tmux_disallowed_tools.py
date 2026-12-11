@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pinky_daemon import agent_registry as registry_module
+from pinky_daemon import tmux_session as tmux_module
 from pinky_daemon.command_runner import CommandResult, ContainerCommandRunner, LocalCommandRunner
 from pinky_daemon.streaming_session import StreamingSessionConfig
 from pinky_daemon.tmux_session import TmuxSession
@@ -218,3 +220,96 @@ async def test_malformed_ownership_preserves_manual_rules(seed_session, ownershi
     assert "Read" in settings["permissions"]["deny"]
     assert "Read" not in settings[MANAGED]
     assert NATIVES <= set(settings["permissions"]["deny"])
+
+
+@pytest.mark.parametrize("seed_session", [True], indirect=True, ids=["container"])
+async def test_invalid_container_settings_still_disable_prompt(seed_session):
+    session, path = seed_session
+    session._config.disallowed_tools = ["Write", PATTERN]
+    path.write_bytes(b'{"hooks": "\xff"}')
+
+    await _launch(session)
+
+    settings = json.loads(path.read_text())
+    assert settings["skipDangerousModePermissionPrompt"] is True
+    assert NATIVES | {"Write", PATTERN} <= set(settings["permissions"]["deny"])
+
+
+@pytest.mark.parametrize("seed_session", [False, True], indirect=True, ids=["local", "container"])
+@pytest.mark.parametrize(
+    "original",
+    [b'{"hooks": {"PreToolUse": [', b'{"hooks": "\xff"}'],
+    ids=["invalid-json", "invalid-utf8"],
+)
+async def test_project_repair_preserves_original_bytes(seed_session, original, capsys):
+    session, _ = seed_session
+    session._config.disallowed_tools = ["Write", PATTERN]
+    path = Path(session._config.working_dir) / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(original)
+
+    await _launch(session)
+
+    backups = list(path.parent.glob("settings.json.invalid-*"))
+    assert len(backups) == 1 and not backups[0].is_symlink()
+    assert backups[0].name.endswith("Z")
+    assert backups[0].read_bytes() == original
+    settings = json.loads(path.read_text())
+    assert NATIVES | {"Write", PATTERN} <= set(settings["permissions"]["deny"])
+    assert "WARN settings deny seed preserved invalid settings" in capsys.readouterr().err
+
+
+def test_hook_sync_and_deny_seed_share_settings_lock(tmp_path, monkeypatch):
+    assert tmux_module.claude_settings_update is registry_module.claude_settings_update
+    registry = registry_module.AgentRegistry(db_path=str(tmp_path / "agents.db"))
+    workspace = tmp_path / "workspace"
+    try:
+        registry.register("sample", working_dir=str(workspace))
+        lock = MagicMock()
+        monkeypatch.setattr(registry_module, "CLAUDE_SETTINGS_LOCK", lock)
+
+        registry.ensure_workspace_hooks("sample")
+        tmux_module._seed_claude_denied_tools("sample", str(workspace), ["Write"])
+
+        assert lock.__enter__.call_count == lock.__exit__.call_count == 2
+        settings = json.loads((workspace / ".claude" / "settings.json").read_text())
+        assert settings["hooks"]["PreToolUse"]
+        assert NATIVES | {"Write"} <= set(settings["permissions"]["deny"])
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("seed_session", [False], indirect=True, ids=["local"])
+async def test_failed_backup_preserves_settings_and_warns_nonfatally(
+    seed_session, monkeypatch, capsys
+):
+    session, path = seed_session
+    original = b'{"hooks": ['
+    path.write_bytes(original)
+
+    def fail_backup(*args, **kwargs):
+        raise OSError("backup publication unavailable")
+
+    monkeypatch.setattr(tmux_module, "replace_agent_bytes", fail_backup)
+
+    await _launch(session)
+
+    assert path.read_bytes() == original
+    assert "WARN settings deny seed failed" in capsys.readouterr().err
+
+
+def test_backup_publication_refuses_existing_leaf_symlink(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "manual.json"
+    outside.write_bytes(b"preserved")
+    backup = workspace / "settings.json.invalid-fixed"
+    backup.symlink_to(outside)
+
+    with pytest.raises(FileExistsError):
+        registry_module.replace_agent_bytes(
+            "sample", workspace, backup, b"original settings", create_only=True, nofollow=True
+        )
+
+    assert backup.is_symlink()
+    assert outside.read_bytes() == b"preserved"

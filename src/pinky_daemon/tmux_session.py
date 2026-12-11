@@ -72,6 +72,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from stat import S_ISREG
 from typing import Literal
@@ -85,6 +86,8 @@ from pinky_daemon import (
 )
 from pinky_daemon.agent_registry import (
     CLAUDE_NATIVE_CROSS_SESSION_DENIED_TOOLS,
+    claude_settings_update,
+    replace_agent_bytes,
     replace_agent_text,
     resolve_agent_path,
     validate_restart_tokens_cap,
@@ -454,11 +457,20 @@ def _seed_claude_denied_tools(
     disallowed_tools: list[str],
 ) -> bool:
     """Reconcile owned deny entries without claiming pre-existing rules."""
-    with _CLAUDE_JSON_SEED_LOCK:
+    with claude_settings_update():
         path = resolve_agent_path(agent_name, project_dir, ".claude", "settings.json")
         try:
-            settings = json.loads(path.read_text()) if path.exists() else {}
-        except json.JSONDecodeError:
+            original = path.read_bytes() if path.exists() else b"{}"
+            settings = json.loads(original.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # Preserve malformed hook configuration before repairing policy.
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+            backup = path.with_name(f"{path.name}.invalid-{stamp}")
+            replace_agent_bytes(
+                agent_name, project_dir, backup, original,
+                create_only=True, nofollow=True,
+            )
+            _log(f"WARN settings deny seed preserved invalid settings in {backup}")
             settings = {}
         if not isinstance(settings, dict):
             settings = {}
@@ -3182,7 +3194,7 @@ class TmuxSession(TransportReplacementMixin):
             "s={}\n"
             "if sp.exists():\n"
             "    try: s=json.loads(sp.read_text())\n"
-            "    except json.JSONDecodeError: s={}\n"
+            "    except Exception: s={}\n"
             "if not isinstance(s,dict): s={}\n"
             # Keep the spawn-critical skip-prompt mutation and the policy
             # repairs before one changed/write gate so a bad policy shape
@@ -4462,7 +4474,7 @@ class TmuxSession(TransportReplacementMixin):
                 )
             except Exception as e:
                 _log(
-                    f"tmux[{self.agent_name}]: settings deny seed failed "
+                    f"WARN settings deny seed failed for tmux[{self.agent_name}] "
                     f"(non-fatal): {e}"
                 )
 

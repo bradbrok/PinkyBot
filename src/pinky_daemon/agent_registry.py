@@ -91,6 +91,14 @@ OUTBOX_REAPER_PAYLOAD_TRIMMED = "[payload trimmed by outbox reaper]"
 # Claude Code CLI 2.1.251: bare names in permissions.deny remove these native
 # tools even under --dangerously-skip-permissions. Revalidate on CLI upgrades.
 CLAUDE_NATIVE_CROSS_SESSION_DENIED_TOOLS = ("SendMessage", "ListAgents")
+CLAUDE_SETTINGS_LOCK = threading.Lock()
+
+
+@contextmanager
+def claude_settings_update():
+    """Serialize project settings updates from hook sync and launch seeds."""
+    with CLAUDE_SETTINGS_LOCK:
+        yield
 
 
 def _validate_buzz_pubkey(value: str, *, field_name: str = "pubkey") -> str:
@@ -179,8 +187,24 @@ def replace_agent_text(
     nofollow: bool = False,
 ) -> Path:
     """Publish a contained file; create-only refuses even dangling leaf links."""
+    return replace_agent_bytes(
+        agent_name, agent_dir, path, content.encode("utf-8"),
+        create_only=create_only, nofollow=nofollow,
+    )
+
+
+def replace_agent_bytes(
+    agent_name: str,
+    agent_dir: str | Path,
+    path: str | Path,
+    content: bytes,
+    *,
+    create_only: bool = False,
+    nofollow: bool = False,
+) -> Path:
+    """Publish exact contained bytes using the same atomic replacement path."""
     if nofollow:
-        return _replace_agent_text_nofollow(
+        return _replace_agent_bytes_nofollow(
             agent_name, agent_dir, path, content, create_only=create_only,
         )
     if create_only:
@@ -192,7 +216,7 @@ def replace_agent_text(
     fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     temp_path = Path(temp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -207,11 +231,11 @@ def replace_agent_text(
     return target
 
 
-def _replace_agent_text_nofollow(
+def _replace_agent_bytes_nofollow(
     agent_name: str,
     agent_dir: str | Path,
     path: str | Path,
-    content: str,
+    content: bytes,
     *,
     create_only: bool,
 ) -> Path:
@@ -234,7 +258,7 @@ def _replace_agent_text_nofollow(
             break
         else:
             raise FileExistsError("could not allocate publication file")
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -2960,6 +2984,7 @@ except Exception as exc:
         )
 
     @staticmethod
+    @claude_settings_update()
     def _sync_hooks_settings(
         settings_path: Path,
         *,
