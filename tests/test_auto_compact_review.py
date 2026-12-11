@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -114,6 +115,7 @@ async def test_api_preparation_passes_the_resolved_model_to_settings(tmp_path, r
         "_resolved_runtime": lambda _: "claude_sdk",
         "_session_class": construct,
         "SHARED_MCP_ENABLED": False, "Path": Path, "_log": lambda *_: None,
+        "asyncio": asyncio,
     }
     bind_function(api_function("_effective_launch_model"), dependencies)
     preparation = api_function("_prepare_streaming_session")
@@ -121,8 +123,7 @@ async def test_api_preparation_passes_the_resolved_model_to_settings(tmp_path, r
         index for index, statement in enumerate(preparation.body)
         if isinstance(statement, ast.Try)
         and any(
-            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "ensure_workspace_hooks"
+            isinstance(node, ast.Attribute) and node.attr == "ensure_workspace_hooks"
             for node in ast.walk(statement)
         )
     ]

@@ -4356,6 +4356,16 @@ class TmuxSession(TransportReplacementMixin):
         than docstring-only.
         """
         self._check_startup_owner()
+        refresh_policy = getattr(self._config, "disallowed_tools_refresh", None)
+        if self._trace_transport_kind == "tmux_claude" and refresh_policy is not None:
+            try:
+                self._config.disallowed_tools = await asyncio.to_thread(refresh_policy)
+            except Exception as exc:
+                _log(
+                    f"WARN settings deny policy refresh failed for tmux[{self.agent_name}] "
+                    f"(using cached denies): {exc!r}"
+                )
+            self._check_startup_owner()
         cwd = self._config.working_dir or "."
         require_legacy_tmux_reaped(self.agent_name,
             setting_provider=getattr(self._registry, "get_setting", None),
@@ -4469,7 +4479,8 @@ class TmuxSession(TransportReplacementMixin):
         # Project policy stays per-agent even when the user config is shared.
         if self._trace_transport_kind == "tmux_claude":
             try:
-                _seed_claude_denied_tools(
+                await asyncio.to_thread(
+                    _seed_claude_denied_tools,
                     self.agent_name, cwd, self._config.disallowed_tools,
                 )
             except Exception as e:
