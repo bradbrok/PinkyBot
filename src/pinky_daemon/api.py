@@ -4183,6 +4183,9 @@ def create_api(
             getattr(agent, "strict_effort_enforcement", False)
         )
         ss._config.idle_timeout = max(0, agent.auto_sleep_hours) * 3600
+        ss._config.disallowed_tools = _get_shared_mode_disallowed_tools(
+            agent_name, skills, agent_registry=agents, stored=getattr(agent, "disallowed_tools", [])
+        )
 
         # Codex transports cache launch values outside StreamingSessionConfig.
         if hasattr(ss, "_codex_model"):
