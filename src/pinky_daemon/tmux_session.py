@@ -72,6 +72,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from stat import S_ISREG
 from typing import Literal
@@ -85,6 +86,10 @@ from pinky_daemon import (
 )
 from pinky_daemon.agent_registry import (
     CLAUDE_NATIVE_CROSS_SESSION_DENIED_TOOLS,
+    claude_settings_update,
+    replace_agent_bytes,
+    replace_agent_text,
+    resolve_agent_path,
     validate_restart_tokens_cap,
 )
 from pinky_daemon.api_readiness import (
@@ -94,6 +99,7 @@ from pinky_daemon.api_readiness import (
     render_prompt,
     wait_for_api,
 )
+from pinky_daemon.async_settings import run_settings_worker
 from pinky_daemon.auth_relay import coordinator as _auth_relay
 from pinky_daemon.auth_relay import extract_relay_oauth_url, looks_like_login_wall
 from pinky_daemon.codex_tmux_transcript import _DISCOVERY_SCAN_LIMIT
@@ -429,6 +435,87 @@ def _is_dead_runtime_stderr(stderr: str) -> bool:
     # container <id> is not running" — the id sits between the words, so a
     # contiguous-substring needle can never match. Require both fragments.
     return "container" in low and "is not running" in low
+
+
+_CLAUDE_MANAGED_DENY_KEY = "_pinkyManagedDeny"
+
+
+def _claude_required_denies(disallowed_tools: list[str]) -> list[str]:
+    stored = disallowed_tools if isinstance(disallowed_tools, list) else []
+    return list(
+        dict.fromkeys(
+            [
+                *CLAUDE_NATIVE_CROSS_SESSION_DENIED_TOOLS,
+                *(tool for tool in stored if isinstance(tool, str)),
+            ]
+        )
+    )
+
+
+def _seed_claude_denied_tools(
+    agent_name: str,
+    project_dir: str,
+    disallowed_tools: list[str],
+) -> bool:
+    """Reconcile owned deny entries without claiming pre-existing rules."""
+    with claude_settings_update():
+        path = resolve_agent_path(agent_name, project_dir, ".claude", "settings.json")
+        try:
+            original = path.read_bytes() if path.exists() else b"{}"
+            settings = json.loads(original.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # Preserve malformed hook configuration before repairing policy.
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+            backup = path.with_name(f"{path.name}.invalid-{stamp}")
+            replace_agent_bytes(
+                agent_name, project_dir, backup, original,
+                create_only=True, nofollow=True,
+            )
+            _log(f"WARN settings deny seed preserved invalid settings in {backup}")
+            settings = {}
+        if not isinstance(settings, dict):
+            settings = {}
+        changed = False
+        permissions = settings.get("permissions")
+        if not isinstance(permissions, dict):
+            permissions = {}
+            settings["permissions"] = permissions
+            changed = True
+        denied_tools = permissions.get("deny")
+        if not isinstance(denied_tools, list):
+            denied_tools = []
+            permissions["deny"] = denied_tools
+            changed = True
+        required = _claude_required_denies(disallowed_tools)
+        managed = settings.get(_CLAUDE_MANAGED_DENY_KEY, [])
+        if not isinstance(managed, list) or any(not isinstance(tool, str) for tool in managed):
+            managed = []
+        managed = list(dict.fromkeys(managed))
+        for tool in managed:
+            if tool not in required and tool in denied_tools:
+                denied_tools.remove(tool)
+                changed = True
+        new_managed = [tool for tool in managed if tool in required]
+        for tool in required:
+            if tool not in denied_tools:
+                denied_tools.append(tool)
+                if tool not in new_managed:
+                    new_managed.append(tool)
+                changed = True
+        if (new_managed or _CLAUDE_MANAGED_DENY_KEY in settings) and (
+            settings.get(_CLAUDE_MANAGED_DENY_KEY) != new_managed
+        ):
+            settings[_CLAUDE_MANAGED_DENY_KEY] = new_managed
+            changed = True
+        if changed:
+            replace_agent_text(
+                agent_name,
+                project_dir,
+                path,
+                json.dumps(settings, indent=2) + "\n",
+                nofollow=True,
+            )
+        return changed
 
 
 def _seed_claude_trust_file(config_path: Path, project_dir: str) -> bool:
@@ -3130,12 +3217,26 @@ class TmuxSession(TransportReplacementMixin):
             "    denied_tools=[]\n"
             "    permissions['deny']=denied_tools\n"
             "    changed=True\n"
-            # Force-union the live-validated bare-name deny boundary while
-            # leaving an explicit inbound policy untouched.
-            f"for tool_name in {CLAUDE_NATIVE_CROSS_SESSION_DENIED_TOOLS!r}:\n"
+            # Match the host settings merge; only retire entries this seed added.
+            f"required={_claude_required_denies(self._config.disallowed_tools)!r}\n"
+            f"managed=s.get({_CLAUDE_MANAGED_DENY_KEY!r},[])\n"
+            "if not isinstance(managed,list) or any(not isinstance(t,str) for t in managed):\n"
+            "    managed=[]\n"
+            "managed=list(dict.fromkeys(managed))\n"
+            "for tool_name in managed:\n"
+            "    if tool_name not in required and tool_name in denied_tools:\n"
+            "        denied_tools.remove(tool_name)\n"
+            "        changed=True\n"
+            "new_managed=[t for t in managed if t in required]\n"
+            "for tool_name in required:\n"
             "    if tool_name not in denied_tools:\n"
             "        denied_tools.append(tool_name)\n"
+            "        if tool_name not in new_managed: new_managed.append(tool_name)\n"
             "        changed=True\n"
+            f"if (new_managed or {_CLAUDE_MANAGED_DENY_KEY!r} in s) and "
+            f"s.get({_CLAUDE_MANAGED_DENY_KEY!r})!=new_managed:\n"
+            f"    s[{_CLAUDE_MANAGED_DENY_KEY!r}]=new_managed\n"
+            "    changed=True\n"
             "if 'crossSessionInbound' not in s:\n"
             "    s['crossSessionInbound']='refuse'\n"
             "    changed=True\n"
@@ -4256,6 +4357,16 @@ class TmuxSession(TransportReplacementMixin):
         than docstring-only.
         """
         self._check_startup_owner()
+        refresh_policy = getattr(self._config, "disallowed_tools_refresh", None)
+        if self._trace_transport_kind == "tmux_claude" and refresh_policy is not None:
+            try:
+                self._config.disallowed_tools = await run_settings_worker(refresh_policy)
+            except Exception as exc:
+                _log(
+                    f"WARN settings deny policy refresh failed for tmux[{self.agent_name}] "
+                    f"(using cached denies): {exc!r}"
+                )
+            self._check_startup_owner()
         cwd = self._config.working_dir or "."
         require_legacy_tmux_reaped(self.agent_name,
             setting_provider=getattr(self._registry, "get_setting", None),
@@ -4365,6 +4476,20 @@ class TmuxSession(TransportReplacementMixin):
             # in-container REPL starts authenticated. Host-side file copy —
             # no container required, so it runs before ensure_started.
             self._seed_container_claude_creds()
+
+        # Project policy stays per-agent even when the user config is shared.
+        if self._trace_transport_kind == "tmux_claude":
+            try:
+                await run_settings_worker(
+                    _seed_claude_denied_tools,
+                    self.agent_name, cwd, self._config.disallowed_tools,
+                )
+            except Exception as e:
+                _log(
+                    f"WARN settings deny seed failed for tmux[{self.agent_name}] "
+                    f"(non-fatal): {e}"
+                )
+            self._check_startup_owner()
 
         # Pulse-v2 idle-prompt gate (task #92) re-arms on every fresh
         # spawn. The new REPL hasn't responded to anything yet, so the

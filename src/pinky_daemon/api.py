@@ -158,6 +158,7 @@ from pinky_daemon.api_models import (
     WriteAgentFileRequest,
 )
 from pinky_daemon.app_store import AppStore
+from pinky_daemon.async_settings import run_settings_worker
 from pinky_daemon.audit_store import AuditStore
 from pinky_daemon.auth import (
     INTERNAL_AGENT_HEADER,
@@ -4160,6 +4161,15 @@ def create_api(
                 setattr(candidate, key, value)
         return candidate
 
+    def _live_streaming_disallowed_tools(agent_name: str) -> list[str]:
+        with agents.committed_reader() as reader:
+            agent = reader.get(agent_name)
+            if not agent or not agent.enabled:
+                raise RuntimeError(f"Agent '{agent_name}' is missing or disabled")
+            return _get_shared_mode_disallowed_tools(
+                agent_name, skills, agent_registry=reader, stored=agent.disallowed_tools,
+            )
+
     def _refresh_streaming_launch_config(agent_name: str, ss) -> None:
         """Refresh process-launch settings on a retained session object.
 
@@ -4183,6 +4193,7 @@ def create_api(
             getattr(agent, "strict_effort_enforcement", False)
         )
         ss._config.idle_timeout = max(0, agent.auto_sleep_hours) * 3600
+        ss._config.disallowed_tools = _live_streaming_disallowed_tools(agent_name)
 
         # Codex transports cache launch values outside StreamingSessionConfig.
         if hasattr(ss, "_codex_model"):
@@ -5151,7 +5162,9 @@ def create_api(
         # .claude/settings.json before we spin up the session. No-op for
         # agents whose workspace already has it.
         try:
-            agents.ensure_workspace_hooks(agent_name, model=effective_model)
+            await run_settings_worker(
+                agents.ensure_workspace_hooks, agent_name, model=effective_model,
+            )
         except Exception as e:
             _log(f"streaming-start: ensure_workspace_hooks({agent_name}) — {e}")
 
@@ -5217,6 +5230,7 @@ def create_api(
             working_dir=work_dir,
             allowed_tools=effective_tools,
             disallowed_tools=effective_disallowed,
+            disallowed_tools_refresh=lambda: _live_streaming_disallowed_tools(agent_name),
             mcp_servers=codex_mcp_servers,
             permission_mode=agent.permission_mode or "bypassPermissions",
             max_turns=agent.max_turns,

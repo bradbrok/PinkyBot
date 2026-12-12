@@ -110,6 +110,8 @@ class StreamingSessionConfig:
     working_dir: str = "."
     allowed_tools: list[str] = field(default_factory=list)
     disallowed_tools: list[str] = field(default_factory=list)
+    # Callable() -> list[str]; refresh only policy before a fresh tmux launch.
+    disallowed_tools_refresh: object = None
     mcp_servers: dict = field(default_factory=dict)
     permission_mode: str = "bypassPermissions"
     max_turns: int = 0

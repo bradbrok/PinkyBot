@@ -91,6 +91,14 @@ OUTBOX_REAPER_PAYLOAD_TRIMMED = "[payload trimmed by outbox reaper]"
 # Claude Code CLI 2.1.251: bare names in permissions.deny remove these native
 # tools even under --dangerously-skip-permissions. Revalidate on CLI upgrades.
 CLAUDE_NATIVE_CROSS_SESSION_DENIED_TOOLS = ("SendMessage", "ListAgents")
+CLAUDE_SETTINGS_LOCK = threading.Lock()
+
+
+@contextmanager
+def claude_settings_update():
+    """Serialize project settings updates from hook sync and launch seeds."""
+    with CLAUDE_SETTINGS_LOCK:
+        yield
 
 
 def _validate_buzz_pubkey(value: str, *, field_name: str = "pubkey") -> str:
@@ -179,8 +187,24 @@ def replace_agent_text(
     nofollow: bool = False,
 ) -> Path:
     """Publish a contained file; create-only refuses even dangling leaf links."""
+    return replace_agent_bytes(
+        agent_name, agent_dir, path, content.encode("utf-8"),
+        create_only=create_only, nofollow=nofollow,
+    )
+
+
+def replace_agent_bytes(
+    agent_name: str,
+    agent_dir: str | Path,
+    path: str | Path,
+    content: bytes,
+    *,
+    create_only: bool = False,
+    nofollow: bool = False,
+) -> Path:
+    """Publish exact contained bytes using the same atomic replacement path."""
     if nofollow:
-        return _replace_agent_text_nofollow(
+        return _replace_agent_bytes_nofollow(
             agent_name, agent_dir, path, content, create_only=create_only,
         )
     if create_only:
@@ -192,7 +216,7 @@ def replace_agent_text(
     fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     temp_path = Path(temp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -207,11 +231,11 @@ def replace_agent_text(
     return target
 
 
-def _replace_agent_text_nofollow(
+def _replace_agent_bytes_nofollow(
     agent_name: str,
     agent_dir: str | Path,
     path: str | Path,
-    content: str,
+    content: bytes,
     *,
     create_only: bool,
 ) -> Path:
@@ -234,7 +258,7 @@ def _replace_agent_text_nofollow(
             break
         else:
             raise FileExistsError("could not allocate publication file")
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -1611,6 +1635,21 @@ def _configure_agents_db_connection(
     )
 
 
+class _CommittedAgentReader:
+    """Expose only row reads from a private committed SQLite snapshot."""
+
+    def __init__(self, registry, connection):
+        self._connection = connection
+        self._columns = registry._AGENT_COLUMNS
+        self._decode = registry._row_to_agent
+
+    def get(self, name: str) -> Agent | None:
+        row = self._connection.execute(
+            f"SELECT {self._columns} FROM agents WHERE name=?", (name,),
+        ).fetchone()
+        return self._decode(row) if row is not None else None
+
+
 class AgentRegistry:
     """SQLite-backed agent registry."""
 
@@ -1621,6 +1660,7 @@ class AgentRegistry:
         buzz_device_key_path: str | None = None,
         catalog: StoreCatalog | None = None,
     ) -> None:
+        self._file_backed = os.fspath(db_path) not in ("", ":memory:")
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         # Absolute path retained so callers (e.g. _write_mcp_json) can hand
         # stdio MCP subprocesses an explicit DB location for request-time
@@ -2654,7 +2694,7 @@ class AgentRegistry:
         any user customizations to existing scripts.
         """
         agent_name = _validate_agent_name(agent_name)
-        agent = self.get(agent_name)
+        agent = self.get_committed(agent_name)
         if not agent or not agent.working_dir:
             return
         work_dir = resolve_agent_path(agent_name, agent.working_dir)
@@ -2960,6 +3000,7 @@ except Exception as exc:
         )
 
     @staticmethod
+    @claude_settings_update()
     def _sync_hooks_settings(
         settings_path: Path,
         *,
@@ -3883,6 +3924,34 @@ except Exception as exc:
         "isolation_mode, container_image, dedicated_config_dir, codex_home, restart_tokens_cap, "
         "tool_policy_enabled, isolated_grants, skill_load_cap"
     )
+
+    @contextmanager
+    def committed_reader(self):
+        """Use committed file snapshots or serialized non-file reads.
+
+        Non-file registries reuse the shared connection and may observe its
+        uncommitted state; the RMW lock only serializes guarded writers.
+        """
+        if not self._file_backed:
+            with self._rmw_lock:
+                yield _CommittedAgentReader(self, self._db)
+            return
+        connection = open_store_connection(
+            self._catalog, "agents", Path(self._db_path).as_uri() + "?mode=ro",
+            owner=FLEET_SIGNING_KEY_OWNER, uri=True,
+        )
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA read_uncommitted=OFF")
+            connection.execute("BEGIN")
+            yield _CommittedAgentReader(self, connection)
+        finally:
+            connection.close()
+
+    def get_committed(self, name: str) -> Agent | None:
+        """Read one row under the registry's documented snapshot policy."""
+        with self.committed_reader() as reader:
+            return reader.get(name)
 
     def get(self, name: str) -> Agent | None:
         """Get an agent by name."""
@@ -9107,9 +9176,9 @@ except Exception as exc:
         stale = dict(input_price=3.0, output_price=15.0, cached_input_price=0.3,
                      cache_write_5m_price=3.75, cache_write_1h_price=6.0)
         if row is not None:
-            for field in added_write_columns:
-                if row[field] == target[field]:
-                    stale[field] = target[field]
+            for column in added_write_columns:
+                if row[column] == target[column]:
+                    stale[column] = target[column]
         corrected = self._correct_model_fields(
             full_id, stale, {field: target[field] for field in stale}, now,
         )
