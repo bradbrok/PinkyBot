@@ -3308,11 +3308,14 @@ except Exception as exc:
             try:
                 (script,) = shlex.split(form[1])
                 path = Path(script)
+                if not path.is_absolute() or form[1] != shlex.quote(script):
+                    return None
                 if str(path.resolve()) == needle:
                     return "live"
-                if path.is_absolute() and path.parts[-3:] == suffix and not path.exists():
+                if path.parts[-3:] == suffix and not path.exists():
                     return "dead"
             except (OSError, RuntimeError, ValueError):
+                # Invalid or unresolvable paths do not identify an installer-owned copy.
                 pass
             return None
 

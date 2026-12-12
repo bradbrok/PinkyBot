@@ -44,6 +44,46 @@ def _script(root: Path) -> Path:
     return path
 
 
+def test_a_relative_user_script_is_preserved_next_to_the_installed_copy(tmp_path, monkeypatch):
+    script = _script(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    user = {
+        "type": "command",
+        "command": f"python3 {script.relative_to(tmp_path)} || true",
+    }
+    command = _policy_command(script)
+    managed = {"type": "command", "command": command, "timeout": 660}
+    hooks = {"PreToolUse": [{"matcher": ".*", "hooks": [user, managed]}]}
+    before = copy.deepcopy(hooks)
+
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script.resolve()),
+        command=command,
+        timeout=660,
+    )
+    assert hooks == before
+
+
+def test_a_double_quoted_variable_path_is_preserved_next_to_the_installed_copy(tmp_path):
+    script = _script(tmp_path / "$NAME")
+    user = {"type": "command", "command": f'python3 "{script}" || true'}
+    command = _policy_command(script)
+    managed = {"type": "command", "command": command, "timeout": 660}
+    hooks = {"PreToolUse": [{"matcher": ".*", "hooks": [user, managed]}]}
+    before = copy.deepcopy(hooks)
+
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script.resolve()),
+        command=command,
+        timeout=660,
+    )
+    assert hooks == before
+
+
 def _installation(tmp_path: Path, *, space: bool = False):
     physical = tmp_path / ("physical path" if space else "physical")
     physical.mkdir()
