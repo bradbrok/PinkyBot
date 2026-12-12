@@ -3023,8 +3023,8 @@ except Exception as exc:
         - If present, adds any missing PinkyBot-managed hook entries to
           PreToolUse / PostToolUse / Stop / SessionStart, preserving
           user-added entries.
-        - Identifies PinkyBot-managed entries by the absolute script path
-          appearing in the command string.
+        - Identifies managed scripts by file identity across path aliases,
+          upgrades a match-all copy, and removes its duplicates together.
         """
         import json as _json
 
@@ -3168,9 +3168,8 @@ except Exception as exc:
             _log(f"agent_registry: created settings.json for {agent_name}")
             return
 
-        # Merge path — add any missing PinkyBot-managed entries. We use
-        # absolute script paths as needles so user-renamed copies aren't
-        # mistaken for already-installed hooks.
+        # Merge each managed script by file identity while preserving hooks
+        # that invoke another file, including user-renamed copies.
         try:
             data = _json.loads(settings_path.read_text())
         except Exception as e:
@@ -3287,28 +3286,121 @@ except Exception as exc:
     def _merge_hook_into_event(
         hooks: dict, event: str, *, needle: str, command: str, timeout: int | None = None,
     ) -> bool:
-        """Insert ``command`` into ``hooks[event]`` if no entry containing
-        ``needle`` exists. Returns True iff the structure was modified.
+        """Upgrade one match-all copy of a managed script and remove duplicates.
 
-        Targets (or creates) the matcher=``.*`` bucket within the event.
-        Idempotent — re-running this with the same args does nothing.
+        Narrow-only copies are left unchanged. If no copy exists, insert into
+        the matcher=``.*`` bucket. Return whether the structure changed.
         """
+        managed_path = Path(needle).resolve()
+
+        def matches_script(existing_command: str) -> bool:
+            try:
+                lexer = shlex.shlex(existing_command, posix=True, punctuation_chars=";&|")
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                words = list(lexer)
+            except ValueError:
+                # Retain the historical match for commands we cannot tokenize.
+                return needle in existing_command
+
+            command_start = True
+            for index, word in enumerate(words):
+                if word in {";", "&&", "||", "&", "|"}:
+                    command_start = True
+                    continue
+                if not command_start:
+                    continue
+                if word in {"if", "then", "else", "do", "exec", "command", "env"}:
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+                    continue
+                command_start = False
+                script = None
+                if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(word).name):
+                    arguments = iter(words[index + 1:])
+                    for argument in arguments:
+                        if argument in {";", "&&", "||", "&", "|"}:
+                            break
+                        if argument.startswith(("-c", "-m")):
+                            break
+                        if argument in {"-W", "-X"}:
+                            next(arguments, None)
+                            continue
+                        if argument == "--":
+                            script = next(arguments, None)
+                            break
+                        if not argument.startswith("-"):
+                            script = argument
+                            break
+                elif Path(word).is_absolute():
+                    script = word
+                if script is None:
+                    continue
+
+                candidate = Path(script)
+                try:
+                    if candidate.resolve() == managed_path:
+                        return True
+                    if candidate.exists():
+                        if candidate.samefile(managed_path):
+                            return True
+                    elif (
+                        candidate.name == managed_path.name
+                        and candidate.parent.name == ".claude"
+                        and candidate.parent.parent.name == managed_path.parent.parent.name
+                    ):
+                        # A removed workspace spelling can leave a fail-closed
+                        # policy command behind. Only this workspace's managed
+                        # filename and directory suffix identify a dead copy.
+                        return True
+                except (OSError, RuntimeError):
+                    # An unreadable path or symlink loop is not proof of a
+                    # duplicate or a missing script.
+                    continue
+            return False
+
         event_list = hooks.setdefault(event, [])
-        for entry in event_list:
-            for h in entry.get("hooks", []):
-                if needle in (h.get("command") or ""):
-                    if (h.get("type") == "command" and h.get("command") == command
-                            and (timeout is None or h.get("timeout") == timeout)):
-                        return False
-                    # PinkyBot-managed hook paths are the identity.  Upgrade
-                    # stale command wrappers in place (for example, remove the
-                    # historical ``2>/dev/null`` status-hook sink) instead of
-                    # treating any path match as permanently current.
-                    h["type"] = "command"
-                    h["command"] = command
-                    if timeout is not None:
-                        h["timeout"] = timeout
-                    return True
+        matches = set()
+        survivor = None
+        for bucket_index, entry in enumerate(event_list):
+            for hook_index, hook in enumerate(entry.get("hooks", [])):
+                if matches_script(hook.get("command") or ""):
+                    position = (bucket_index, hook_index)
+                    matches.add(position)
+                    if survivor is None and entry.get("matcher", "") in (".*", "*", ""):
+                        survivor = position
+
+        if matches:
+            if survivor is None:
+                return False
+            bucket_index, hook_index = survivor
+            hook = event_list[bucket_index]["hooks"][hook_index]
+            changed = (
+                hook.get("type") != "command" or hook.get("command") != command
+                or (timeout is not None and hook.get("timeout") != timeout)
+            )
+            hook["type"] = "command"
+            hook["command"] = command
+            if timeout is not None:
+                hook["timeout"] = timeout
+
+            kept_buckets = []
+            for bucket_index, entry in enumerate(event_list):
+                original = entry.get("hooks", [])
+                kept = [
+                    hook for hook_index, hook in enumerate(original)
+                    if (bucket_index, hook_index) not in matches
+                    or (bucket_index, hook_index) == survivor
+                ]
+                if len(kept) != len(original):
+                    changed = True
+                    if not kept:
+                        continue
+                    entry["hooks"] = kept
+                kept_buckets.append(entry)
+            if changed:
+                event_list[:] = kept_buckets
+            return changed
 
         target_bucket = None
         for entry in event_list:
