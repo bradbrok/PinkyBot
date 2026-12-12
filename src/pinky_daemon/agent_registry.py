@@ -1660,6 +1660,7 @@ class AgentRegistry:
         buzz_device_key_path: str | None = None,
         catalog: StoreCatalog | None = None,
     ) -> None:
+        self._file_backed = os.fspath(db_path) not in ("", ":memory:")
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         # Absolute path retained so callers (e.g. _write_mcp_json) can hand
         # stdio MCP subprocesses an explicit DB location for request-time
@@ -3926,7 +3927,15 @@ except Exception as exc:
 
     @contextmanager
     def committed_reader(self):
-        """Open one read-only transaction without sharing pending writes."""
+        """Use committed file snapshots or serialized non-file reads.
+
+        Non-file registries reuse the shared connection and may observe its
+        uncommitted state; the RMW lock only serializes guarded writers.
+        """
+        if not self._file_backed:
+            with self._rmw_lock:
+                yield _CommittedAgentReader(self, self._db)
+            return
         connection = open_store_connection(
             self._catalog, "agents", Path(self._db_path).as_uri() + "?mode=ro",
             owner=FLEET_SIGNING_KEY_OWNER, uri=True,
@@ -3940,7 +3949,7 @@ except Exception as exc:
             connection.close()
 
     def get_committed(self, name: str) -> Agent | None:
-        """Read one committed row and close its private connection."""
+        """Read one row under the registry's documented snapshot policy."""
         with self.committed_reader() as reader:
             return reader.get(name)
 

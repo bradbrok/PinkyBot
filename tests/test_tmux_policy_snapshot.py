@@ -207,6 +207,23 @@ async def test_seed_await_rechecks_owner_before_prompt_publication(
         await session.disconnect()
 
 
+def test_non_file_registry_refreshes_hooks_and_committed_reads(tmp_path):
+    registry = registry_module.AgentRegistry(db_path="")
+    workspace = tmp_path / "workspace"
+    try:
+        registry.register("sample", working_dir=str(workspace))
+        settings = workspace / ".claude" / "settings.json"
+        settings.unlink()
+
+        registry.ensure_workspace_hooks("sample")
+
+        assert settings.is_file()
+        agent = registry.get_committed("sample")
+        assert agent.name == "sample" and agent.working_dir == str(workspace)
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("operation", ["seed", "refresh", "hooks"])
 async def test_cancelled_settings_call_settles_its_worker(daemon, tmp_path, monkeypatch, operation):
     d = daemon("off")
