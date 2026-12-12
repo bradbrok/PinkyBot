@@ -3288,10 +3288,12 @@ except Exception as exc:
     ) -> bool:
         """Upgrade one match-all copy of a managed script and remove duplicates.
 
+        ``needle`` is the owner-resolved path supplied by settings sync.
         Narrow-only copies are left unchanged. If no copy exists, insert into
         the matcher=``.*`` bucket. Return whether the structure changed.
         """
-        managed_path = Path(needle).resolve()
+        managed_name = os.path.basename(needle)
+        workspace_name = os.path.basename(os.path.dirname(os.path.dirname(needle)))
 
         def matches_script(existing_command: str) -> bool:
             try:
@@ -3339,20 +3341,20 @@ except Exception as exc:
 
                 candidate = Path(script)
                 try:
-                    if candidate.resolve() == managed_path:
+                    if str(candidate.resolve()) == needle:
                         return True
-                    if candidate.exists():
-                        if candidate.samefile(managed_path):
+                    try:
+                        candidate.stat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        if (
+                            candidate.name == managed_name
+                            and candidate.parent.name == ".claude"
+                            and candidate.parent.parent.name == workspace_name
+                        ):
+                            # A removed workspace spelling can leave a fail-closed
+                            # policy command behind. Only this workspace's managed
+                            # filename and directory suffix identify a dead copy.
                             return True
-                    elif (
-                        candidate.name == managed_path.name
-                        and candidate.parent.name == ".claude"
-                        and candidate.parent.parent.name == managed_path.parent.parent.name
-                    ):
-                        # A removed workspace spelling can leave a fail-closed
-                        # policy command behind. Only this workspace's managed
-                        # filename and directory suffix identify a dead copy.
-                        return True
                 except (OSError, RuntimeError):
                     # An unreadable path or symlink loop is not proof of a
                     # duplicate or a missing script.
