@@ -131,10 +131,11 @@ def test_the_match_all_copy_survives_instead_of_the_first_narrow_copy(tmp_path, 
 
 def test_copies_only_under_different_narrow_matchers_are_unchanged(tmp_path):
     script = _script(tmp_path)
+    current = {"type": "command", "command": _policy_command(script), "timeout": 660}
     hooks = {
         "PreToolUse": [
-            {"matcher": "Read", "hooks": [_entry(script)]},
-            {"matcher": "Write", "hooks": [_entry(script)]},
+            {"matcher": "Read", "hooks": [copy.deepcopy(current)]},
+            {"matcher": "Write", "hooks": [copy.deepcopy(current)]},
         ]
     }
     before = copy.deepcopy(hooks)
@@ -190,7 +191,12 @@ def test_other_files_and_user_hooks_keep_their_content_and_order(tmp_path):
 
 def test_a_script_path_used_as_user_command_data_is_not_a_script_token(tmp_path):
     script = _script(tmp_path)
-    user = {"type": "command", "command": f"printf '%s' {shlex.quote(str(script))}"}
+    other = tmp_path / "user_hook.py"
+    other.write_text("# user fixture\n")
+    user = {
+        "type": "command",
+        "command": f"python3 {shlex.quote(str(other))} {shlex.quote(str(script))}",
+    }
     command = _policy_command(script)
     managed = {"type": "command", "command": command, "timeout": 660}
     hooks = {"PreToolUse": [{"matcher": ".*", "hooks": [user, managed]}]}
@@ -324,3 +330,195 @@ def test_policy_is_preserved_through_one_atomic_write_and_a_no_write_second_run(
     assert path.read_bytes() == content
     assert path.stat().st_mtime_ns == mtime
     assert len(publishes) == len(replacements) == 1
+
+
+@pytest.mark.parametrize("matchers", [("Bash",), ("Bash", "Read")])
+def test_dead_narrow_copies_do_not_count_as_installed(tmp_path, matchers):
+    script = _script(tmp_path / "current")
+    dead = tmp_path / "removed" / "workspace" / ".claude" / _POLICY
+    empty = {"matcher": "Never", "hooks": []}
+    hooks = {
+        "PreToolUse": [
+            *({"matcher": matcher, "hooks": [_entry(dead)]} for matcher in matchers),
+            empty,
+        ]
+    }
+    command = _policy_command(script)
+
+    assert AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == [
+        empty,
+        {"matcher": ".*", "hooks": [{"type": "command", "command": command, "timeout": 660}]},
+    ]
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+
+
+def test_dead_narrow_policy_is_repaired_in_one_settings_publication(tmp_path, monkeypatch):
+    directory, path, current, _ = _installation(tmp_path)
+    settings = copy.deepcopy(current)
+    pre = settings["hooks"]["PreToolUse"]
+    pre[0]["hooks"] = [hook for hook in pre[0]["hooks"] if _POLICY not in hook["command"]]
+    dead = tmp_path / "removed" / "workspace" / ".claude" / _POLICY
+    user = {"type": "command", "command": "user-check", "timeout": 7}
+    pre.append({"matcher": "Bash", "hooks": [_entry(dead), user]})
+    path.write_text(json.dumps(settings))
+    publishes = []
+    original = agent_registry.replace_agent_text
+
+    def publish(name, workspace, target, content, **kwargs):
+        if Path(target) == path:
+            assert agent_registry.CLAUDE_SETTINGS_LOCK.locked()
+            data = json.loads(content)
+            policies = [
+                (bucket, hook)
+                for bucket in data["hooks"]["PreToolUse"]
+                for hook in bucket["hooks"]
+                if _POLICY in hook["command"]
+            ]
+            assert len(policies) == 1
+            bucket, hook = policies[0]
+            assert bucket["matcher"] == ".*"
+            assert hook["command"] == _policy_command(directory / ".claude" / _POLICY)
+            assert hook["timeout"] == agent_registry.TOOL_POLICY_HOOK_TIMEOUT_SEC
+            publishes.append(data)
+        return original(name, workspace, target, content, **kwargs)
+
+    monkeypatch.setattr(agent_registry, "replace_agent_text", publish)
+    AgentRegistry._setup_hooks(directory, "sample")
+    assert len(publishes) == 1
+    assert publishes[0]["hooks"]["PreToolUse"][-1] == {"matcher": "Bash", "hooks": [user]}
+    mtime = path.stat().st_mtime_ns
+    AgentRegistry._setup_hooks(directory, "sample")
+    assert len(publishes) == 1
+    assert path.stat().st_mtime_ns == mtime
+
+
+def _wrapped_command(script: Path, wrapper: str, argument: Path | None = None) -> str:
+    command = f"python3 {shlex.quote(str(script))}"
+    if argument is not None:
+        command += f" {shlex.quote(str(argument))}"
+    if wrapper == "timeout":
+        return f"timeout 5 {command}"
+    if wrapper == "shell":
+        return f"bash -c {shlex.quote(command)}"
+    if wrapper == "opaque":
+        return f"custom-runner --hook {shlex.quote(str(script))}"
+    return command
+
+
+@pytest.mark.parametrize("wrapper", ["timeout", "shell", "opaque"])
+def test_wrapped_managed_commands_are_upgraded_without_adding_a_copy(tmp_path, wrapper):
+    script = _script(tmp_path / "path with spaces")
+    old = {"type": "command", "command": _wrapped_command(script, wrapper), "timeout": 17}
+    hooks = {"PreToolUse": [{"matcher": ".*", "hooks": [old]}]}
+    command = _policy_command(script)
+
+    assert AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == [
+        {"matcher": ".*", "hooks": [{"type": "command", "command": command, "timeout": 660}]},
+    ]
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["python", "timeout", "shell"])
+def test_wrapped_foreign_script_with_managed_path_argument_is_preserved(tmp_path, wrapper):
+    script = _script(tmp_path / "owned")
+    foreign = _script(tmp_path / "foreign")
+    user = {"type": "command", "command": _wrapped_command(foreign, wrapper, script)}
+    command = _policy_command(script)
+    managed = {"type": "command", "command": command, "timeout": 660}
+    hooks = {"PreToolUse": [{"matcher": ".*", "hooks": [user, managed]}]}
+    before = copy.deepcopy(hooks)
+
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks == before
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("stale", ["command", "timeout", "both"])
+def test_live_narrow_copies_are_all_upgraded_in_place(tmp_path, count, stale):
+    script = _script(tmp_path)
+    command = _policy_command(script)
+    entries = []
+    for matcher in ("Bash", "Read")[:count]:
+        hook = {"type": "command", "command": command, "timeout": 660, "note": matcher}
+        if stale in ("command", "both"):
+            hook["command"] = _command(script)
+        if stale in ("timeout", "both"):
+            hook["timeout"] = 17
+        entries.append({"matcher": matcher, "hooks": [hook]})
+    hooks = {"PreToolUse": entries}
+    expected = copy.deepcopy(entries)
+    for bucket in expected:
+        bucket["hooks"][0].update(command=command, timeout=660)
+
+    assert AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == expected
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == expected
+
+
+def test_live_and_dead_narrow_copies_keep_their_matchers_when_repaired(tmp_path):
+    script = _script(tmp_path / "current")
+    dead = tmp_path / "removed" / "workspace" / ".claude" / _POLICY
+    command = _policy_command(script)
+    hooks = {
+        "PreToolUse": [
+            {"matcher": "Read", "hooks": [{"type": "command", "command": command, "timeout": 660}]},
+            {"matcher": "Bash", "hooks": [_entry(dead)]},
+        ]
+    }
+
+    assert AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == [
+        {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 660}]}
+        for matcher in ("Read", "Bash")
+    ]

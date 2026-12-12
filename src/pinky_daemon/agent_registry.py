@@ -3023,8 +3023,8 @@ except Exception as exc:
         - If present, adds any missing PinkyBot-managed hook entries to
           PreToolUse / PostToolUse / Stop / SessionStart, preserving
           user-added entries.
-        - Identifies managed scripts by file identity across path aliases,
-          upgrades a match-all copy, and removes its duplicates together.
+        - Identifies managed scripts across path aliases, repairs stale
+          commands, and coalesces copies when a match-all copy is available.
         """
         import json as _json
 
@@ -3286,16 +3286,18 @@ except Exception as exc:
     def _merge_hook_into_event(
         hooks: dict, event: str, *, needle: str, command: str, timeout: int | None = None,
     ) -> bool:
-        """Upgrade one match-all copy of a managed script and remove duplicates.
+        """Repair managed hooks, coalescing copies only under a match-all matcher.
 
         ``needle`` is the owner-resolved path supplied by settings sync.
-        Narrow-only copies are left unchanged. If no copy exists, insert into
-        the matcher=``.*`` bucket. Return whether the structure changed.
+        Live narrow copies keep their matchers and are upgraded in place.
+        Dead copies alone do not satisfy installation. Return whether changed.
         """
         managed_name = os.path.basename(needle)
         workspace_name = os.path.basename(os.path.dirname(os.path.dirname(needle)))
 
-        def matches_script(existing_command: str) -> bool:
+        def match_kind(existing_command: str, depth: int = 0) -> str | None:
+            if depth > 4:
+                return None
             try:
                 lexer = shlex.shlex(existing_command, posix=True, punctuation_chars=";&|")
                 lexer.whitespace_split = True
@@ -3303,22 +3305,56 @@ except Exception as exc:
                 words = list(lexer)
             except ValueError:
                 # Retain the historical match for commands we cannot tokenize.
-                return needle in existing_command
+                return "live" if needle in existing_command else None
 
             command_start = True
+            found_script = False
             for index, word in enumerate(words):
                 if word in {";", "&&", "||", "&", "|"}:
                     command_start = True
                     continue
                 if not command_start:
                     continue
-                if word in {"if", "then", "else", "do", "exec", "command", "env"}:
+                if word in {"if", "then", "else", "do", "exec", "command"}:
                     continue
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
                     continue
                 command_start = False
                 script = None
-                if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(word).name):
+                executable = Path(word).name
+                if executable in {"timeout", "env"}:
+                    # Locate the wrapped executable without mistaking a
+                    # duration, option, or environment assignment for a script.
+                    start = next((
+                        i for i in range(index + 1, len(words))
+                        if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(words[i]).name)
+                        or Path(words[i]).name in {"bash", "sh", "dash", "ksh", "zsh"}
+                        or Path(words[i]).is_absolute()
+                    ), None)
+                    if start is not None:
+                        kind = match_kind(shlex.join(words[start:]), depth + 1)
+                        if kind in {"live", "dead"}:
+                            return kind
+                        found_script |= kind == "foreign"
+                    continue
+                if executable in {"bash", "sh", "dash", "ksh", "zsh"}:
+                    arguments = iter(words[index + 1:])
+                    for argument in arguments:
+                        if argument in {";", "&&", "||", "&", "|"}:
+                            break
+                        if argument.startswith("-") and not argument.startswith("--"):
+                            if "c" in argument[1:]:
+                                nested = next(arguments, "")
+                                kind = match_kind(nested, depth + 1)
+                                if kind in {"live", "dead"}:
+                                    return kind
+                                found_script |= kind == "foreign"
+                                break
+                            continue
+                        if not argument.startswith("-"):
+                            script = argument
+                            break
+                elif re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", executable):
                     arguments = iter(words[index + 1:])
                     for argument in arguments:
                         if argument in {";", "&&", "||", "&", "|"}:
@@ -3339,10 +3375,11 @@ except Exception as exc:
                 if script is None:
                     continue
 
+                found_script = True
                 candidate = Path(script)
                 try:
                     if str(candidate.resolve()) == needle:
-                        return True
+                        return "live"
                     try:
                         candidate.stat()
                     except (FileNotFoundError, NotADirectoryError):
@@ -3354,45 +3391,50 @@ except Exception as exc:
                             # A removed workspace spelling can leave a fail-closed
                             # policy command behind. Only this workspace's managed
                             # filename and directory suffix identify a dead copy.
-                            return True
+                            return "dead"
                 except (OSError, RuntimeError):
                     # An unreadable path or symlink loop is not proof of a
                     # duplicate or a missing script.
                     continue
-            return False
+            # Opaque wrappers retain the old text match. A parsed foreign
+            # script prevents its managed-path arguments from matching.
+            if not found_script:
+                return "live" if needle in existing_command else None
+            return "foreign"
 
-        event_list = hooks.setdefault(event, [])
-        matches = set()
-        survivor = None
-        for bucket_index, entry in enumerate(event_list):
-            for hook_index, hook in enumerate(entry.get("hooks", [])):
-                if matches_script(hook.get("command") or ""):
-                    position = (bucket_index, hook_index)
-                    matches.add(position)
-                    if survivor is None and entry.get("matcher", "") in (".*", "*", ""):
-                        survivor = position
-
-        if matches:
-            if survivor is None:
-                return False
-            bucket_index, hook_index = survivor
-            hook = event_list[bucket_index]["hooks"][hook_index]
+        def upgrade(hook: dict) -> bool:
             changed = (
                 hook.get("type") != "command" or hook.get("command") != command
                 or (timeout is not None and hook.get("timeout") != timeout)
             )
-            hook["type"] = "command"
-            hook["command"] = command
-            if timeout is not None:
-                hook["timeout"] = timeout
+            if changed:
+                hook["type"] = "command"
+                hook["command"] = command
+                if timeout is not None:
+                    hook["timeout"] = timeout
+            return changed
 
+        event_list = hooks.setdefault(event, [])
+        matches = {}
+        survivor = None
+        for bucket_index, entry in enumerate(event_list):
+            for hook_index, hook in enumerate(entry.get("hooks", [])):
+                kind = match_kind(hook.get("command") or "")
+                if kind in {"live", "dead"}:
+                    position = (bucket_index, hook_index)
+                    matches[position] = kind
+                    if survivor is None and entry.get("matcher", "") in (".*", "*", ""):
+                        survivor = position
+
+        def remove_copies(keep: tuple[int, int] | None) -> bool:
+            changed = False
             kept_buckets = []
             for bucket_index, entry in enumerate(event_list):
                 original = entry.get("hooks", [])
                 kept = [
                     hook for hook_index, hook in enumerate(original)
                     if (bucket_index, hook_index) not in matches
-                    or (bucket_index, hook_index) == survivor
+                    or (bucket_index, hook_index) == keep
                 ]
                 if len(kept) != len(original):
                     changed = True
@@ -3402,6 +3444,20 @@ except Exception as exc:
                 kept_buckets.append(entry)
             if changed:
                 event_list[:] = kept_buckets
+            return changed
+
+        if survivor is not None:
+            bucket_index, hook_index = survivor
+            changed = upgrade(event_list[bucket_index]["hooks"][hook_index])
+            changed |= remove_copies(survivor)
+            return changed
+
+        if "live" in matches.values():
+            # Preserve each narrow scope, repairing stale and dead spellings
+            # in place rather than coalescing intentionally distinct matchers.
+            changed = False
+            for bucket_index, hook_index in matches:
+                changed |= upgrade(event_list[bucket_index]["hooks"][hook_index])
             return changed
 
         target_bucket = None
@@ -3417,6 +3473,9 @@ except Exception as exc:
             {"type": "command", "command": command,
              **({"timeout": timeout} if timeout is not None else {})}
         )
+        # Only dead narrow copies (or no copies) remained. Install a working
+        # match-all entry before removing dead commands in the same update.
+        remove_copies(None)
         return True
 
     # ── Agent CRUD ──────────────────────────────────────────
