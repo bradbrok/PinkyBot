@@ -262,6 +262,7 @@ def test_unparseable_commands_keep_the_text_match_fallback(tmp_path):
     )
     assert hooks["PreToolUse"][0]["hooks"] == [
         {"type": "command", "command": command, "timeout": 660},
+        malformed,
     ]
     assert not AgentRegistry._merge_hook_into_event(
         hooks,
@@ -522,3 +523,180 @@ def test_live_and_dead_narrow_copies_keep_their_matchers_when_repaired(tmp_path)
         {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 660}]}
         for matcher in ("Read", "Bash")
     ]
+
+
+def _linked_script(tmp_path):
+    script = _script(tmp_path / "physical")
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path / "physical", target_is_directory=True)
+    return script, linked / "workspace" / ".claude" / _POLICY
+
+
+def _assert_unknown_entry_kept(script, unknown, *, first=True):
+    command = _policy_command(script)
+    managed = {"type": "command", "command": command, "timeout": 660}
+    entries = [unknown, managed] if first else [managed, unknown]
+    hooks = {"PreToolUse": [{"matcher": ".*", "hooks": entries}]}
+    before = copy.deepcopy(hooks)
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks == before
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks == before
+
+
+@pytest.mark.parametrize("separator", [";", "&&", "||", "&", "|"])
+def test_quoted_separators_do_not_turn_user_arguments_into_hook_commands(tmp_path, separator):
+    script, alias = _linked_script(tmp_path)
+    other = tmp_path / "user_hook.py"
+    other.write_text("# user fixture\n")
+    user = {
+        "type": "command",
+        "command": f"python3 {other} {shlex.quote(separator)} python3 {alias}",
+    }
+    _assert_unknown_entry_kept(script, user)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "env ./user_hook.py",
+        "timeout 5 ./user_hook.py",
+        "env FOO=1 ./u.py",
+    ],
+)
+def test_relative_wrapped_user_scripts_do_not_select_a_later_path_argument(
+    tmp_path,
+    monkeypatch,
+    prefix,
+):
+    script, alias = _linked_script(tmp_path)
+    (tmp_path / "user_hook.py").write_text("# user fixture\n")
+    (tmp_path / "u.py").write_text("# user fixture\n")
+    monkeypatch.chdir(tmp_path)
+    _assert_unknown_entry_kept(script, {"type": "command", "command": f"{prefix} {alias}"})
+
+
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize(
+    "odd",
+    [
+        None,
+        "unrecognized hook",
+        {"type": "command", "command": 42},
+        {"type": "command", "command": ["value"]},
+        {"type": "command", "command": {}},
+        {"type": "command", "command": "python3 user\0hook.py || true"},
+        {"type": "prompt", "prompt": "user prompt"},
+        {"type": "command"},
+    ],
+    ids=[
+        "null",
+        "string",
+        "number-command",
+        "list-command",
+        "dict-command",
+        "nul-path",
+        "prompt",
+        "missing-command",
+    ],
+)
+def test_unrecognized_hook_values_are_preserved_without_exceptions(tmp_path, first, odd):
+    script = _script(tmp_path)
+    _assert_unknown_entry_kept(script, copy.deepcopy(odd), first=first)
+
+
+def test_unrecognized_buckets_survive_copy_deduplication(tmp_path):
+    script, alias = _linked_script(tmp_path)
+    command = _policy_command(script)
+    current = {"type": "command", "command": command, "timeout": 660}
+    bucket = {
+        "matcher": ".*",
+        "hooks": [
+            {"type": "command", "command": _policy_command(alias), "timeout": 660},
+            copy.deepcopy(current),
+        ],
+    }
+    hooks = {"PreToolUse": [None, bucket, "unrecognized bucket", {"matcher": "Bash"}]}
+
+    assert AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == [
+        None,
+        {"matcher": ".*", "hooks": [current]},
+        "unrecognized bucket",
+        {"matcher": "Bash"},
+    ]
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["timeout", "shell", "opaque"])
+def test_wrappers_next_to_an_installed_copy_are_not_owned_copies(tmp_path, wrapper):
+    script = _script(tmp_path)
+    unknown = {"type": "command", "command": _wrapped_command(script, wrapper), "timeout": 17}
+    _assert_unknown_entry_kept(script, unknown)
+
+
+@pytest.mark.parametrize("value", [None, 42, "unrecognized collection", {}])
+def test_non_list_hook_collections_are_preserved_during_installation(tmp_path, value):
+    script = _script(tmp_path)
+    unknown = {"matcher": ".*", "hooks": copy.deepcopy(value)}
+    hooks = {"PreToolUse": [copy.deepcopy(unknown)]}
+    command = _policy_command(script)
+
+    assert AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+    assert hooks["PreToolUse"] == [
+        unknown,
+        {"matcher": ".*", "hooks": [{"type": "command", "command": command, "timeout": 660}]},
+    ]
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=command,
+        timeout=660,
+    )
+
+
+@pytest.mark.parametrize("value", [None, 42, "unrecognized event", {}])
+def test_non_list_events_are_preserved_without_exceptions(tmp_path, value):
+    script = _script(tmp_path)
+    hooks = {"PreToolUse": copy.deepcopy(value)}
+    before = copy.deepcopy(hooks)
+
+    assert not AgentRegistry._merge_hook_into_event(
+        hooks,
+        "PreToolUse",
+        needle=str(script),
+        command=_policy_command(script),
+        timeout=660,
+    )
+    assert hooks == before
