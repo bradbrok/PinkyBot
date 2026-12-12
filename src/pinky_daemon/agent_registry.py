@@ -3023,8 +3023,8 @@ except Exception as exc:
         - If present, adds any missing PinkyBot-managed hook entries to
           PreToolUse / PostToolUse / Stop / SessionStart, preserving
           user-added entries.
-        - Identifies PinkyBot-managed entries by the absolute script path
-          appearing in the command string.
+        - Recognizes installer-written command forms across path aliases,
+          repairs stale commands, and coalesces match-all copies.
         """
         import json as _json
 
@@ -3168,9 +3168,8 @@ except Exception as exc:
             _log(f"agent_registry: created settings.json for {agent_name}")
             return
 
-        # Merge path — add any missing PinkyBot-managed entries. We use
-        # absolute script paths as needles so user-renamed copies aren't
-        # mistaken for already-installed hooks.
+        # Only installer-written command forms count as owned copies. The
+        # helper retains legacy text upgrades when no working copy is found.
         try:
             data = _json.loads(settings_path.read_text())
         except Exception as e:
@@ -3287,43 +3286,90 @@ except Exception as exc:
     def _merge_hook_into_event(
         hooks: dict, event: str, *, needle: str, command: str, timeout: int | None = None,
     ) -> bool:
-        """Insert ``command`` into ``hooks[event]`` if no entry containing
-        ``needle`` exists. Returns True iff the structure was modified.
+        """Repair fixed-form managed hooks and coalesce copies around a match-all matcher.
 
-        Targets (or creates) the matcher=``.*`` bucket within the event.
-        Idempotent — re-running this with the same args does nothing.
+        ``needle`` is already owner-resolved; only its lexical suffix is needed here.
+        Only commands in the exact form this installer writes are treated as copies,
+        and only when their script path resolves to ``needle`` (or is a missing path
+        with this workspace's managed suffix). Anything else is a user's entry. If no
+        working copy is recognized, the first command containing ``needle`` is
+        upgraded in place, as before. Return whether the structure changed.
         """
+        suffix = tuple(needle.rsplit(os.sep, 3)[-3:])
+
+        def copy_kind(existing: object) -> str | None:
+            form = isinstance(existing, str) and re.fullmatch(
+                r'(?:if \[ "\$\{PINKY_TOOL_POLICY:-off\}" = "off" \]; then exit 0; fi; )?'
+                r'python3 (.+?)(?: "\$CLAUDE_PROJECT_DIR")?(?: 2>/dev/null)? \|\| (?:true|exit 2)',
+                existing,
+            )
+            if not form:
+                return None
+            try:
+                (script,) = shlex.split(form[1])
+                path = Path(script)
+                if not path.is_absolute() or form[1] != shlex.quote(script):
+                    return None
+                if str(path.resolve()) == needle:
+                    return "live"
+                if path.parts[-3:] == suffix and not path.exists():
+                    return "dead"
+            except (OSError, RuntimeError, ValueError):
+                # Invalid or unresolvable paths do not identify an installer-owned copy.
+                pass
+            return None
+
+        def upgrade(hook: dict) -> bool:
+            wanted = {"type": "command", "command": command}
+            if timeout is not None:
+                wanted["timeout"] = timeout
+            if all(hook.get(key) == value for key, value in wanted.items()):
+                return False
+            hook.update(wanted)
+            return True
+
         event_list = hooks.setdefault(event, [])
-        for entry in event_list:
-            for h in entry.get("hooks", []):
-                if needle in (h.get("command") or ""):
-                    if (h.get("type") == "command" and h.get("command") == command
-                            and (timeout is None or h.get("timeout") == timeout)):
-                        return False
-                    # PinkyBot-managed hook paths are the identity.  Upgrade
-                    # stale command wrappers in place (for example, remove the
-                    # historical ``2>/dev/null`` status-hook sink) instead of
-                    # treating any path match as permanently current.
-                    h["type"] = "command"
-                    h["command"] = command
-                    if timeout is not None:
-                        h["timeout"] = timeout
-                    return True
+        if not isinstance(event_list, list):
+            return False
+        entries = [
+            (bucket, hook)
+            for bucket in event_list if isinstance(bucket, dict)
+            and isinstance(bucket.get("hooks"), list)
+            for hook in bucket["hooks"] if isinstance(hook, dict)
+        ]
+        copies = [(b, h, k) for b, h in entries if (k := copy_kind(h.get("command")))]
+        wide = [c for c in copies if c[0].get("matcher", "") in (".*", "*", "")]
+        live = [c for c in copies if c[2] == "live"]
 
-        target_bucket = None
-        for entry in event_list:
-            if entry.get("matcher") == ".*":
-                target_bucket = entry
-                break
-        if target_bucket is None:
-            target_bucket = {"matcher": ".*", "hooks": []}
-            event_list.append(target_bucket)
+        changed = False
+        if wide:
+            keep = [wide[0][1]]
+        elif live:
+            # Narrow scopes are deliberate: repair each one, merge none.
+            keep = [h for _, h, _ in copies]
+        else:
+            keep = [h for _, h in entries
+                    if isinstance(h.get("command"), str) and needle in h["command"]][:1]
+            if not keep:
+                target = next((b for b in event_list
+                               if isinstance(b, dict) and b.get("matcher") == ".*"
+                               and isinstance(b.get("hooks", []), list)), None)
+                if target is None:
+                    target = {"matcher": ".*", "hooks": []}
+                    event_list.append(target)
+                keep = [{}]
+                target.setdefault("hooks", []).append(keep[0])
+        for hook in keep:
+            changed |= upgrade(hook)
 
-        target_bucket.setdefault("hooks", []).append(
-            {"type": "command", "command": command,
-             **({"timeout": timeout} if timeout is not None else {})}
-        )
-        return True
+        drop = {id(h) for _, h, _ in copies} - {id(h) for h in keep}
+        if drop:
+            for bucket in {id(b): b for b, h, _ in copies if id(h) in drop}.values():
+                bucket["hooks"] = [h for h in bucket["hooks"] if id(h) not in drop]
+                if not bucket["hooks"]:
+                    event_list[:] = [b for b in event_list if b is not bucket]
+            changed = True
+        return changed
 
     # ── Agent CRUD ──────────────────────────────────────────
 
