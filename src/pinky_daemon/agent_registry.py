@@ -1635,6 +1635,21 @@ def _configure_agents_db_connection(
     )
 
 
+class _CommittedAgentReader:
+    """Expose only row reads from a private committed SQLite snapshot."""
+
+    def __init__(self, registry, connection):
+        self._connection = connection
+        self._columns = registry._AGENT_COLUMNS
+        self._decode = registry._row_to_agent
+
+    def get(self, name: str) -> Agent | None:
+        row = self._connection.execute(
+            f"SELECT {self._columns} FROM agents WHERE name=?", (name,),
+        ).fetchone()
+        return self._decode(row) if row is not None else None
+
+
 class AgentRegistry:
     """SQLite-backed agent registry."""
 
@@ -2678,7 +2693,7 @@ class AgentRegistry:
         any user customizations to existing scripts.
         """
         agent_name = _validate_agent_name(agent_name)
-        agent = self.get(agent_name)
+        agent = self.get_committed(agent_name)
         if not agent or not agent.working_dir:
             return
         work_dir = resolve_agent_path(agent_name, agent.working_dir)
@@ -3908,6 +3923,26 @@ except Exception as exc:
         "isolation_mode, container_image, dedicated_config_dir, codex_home, restart_tokens_cap, "
         "tool_policy_enabled, isolated_grants, skill_load_cap"
     )
+
+    @contextmanager
+    def committed_reader(self):
+        """Open one read-only transaction without sharing pending writes."""
+        connection = open_store_connection(
+            self._catalog, "agents", Path(self._db_path).as_uri() + "?mode=ro",
+            owner=FLEET_SIGNING_KEY_OWNER, uri=True,
+        )
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA read_uncommitted=OFF")
+            connection.execute("BEGIN")
+            yield _CommittedAgentReader(self, connection)
+        finally:
+            connection.close()
+
+    def get_committed(self, name: str) -> Agent | None:
+        """Read one committed row and close its private connection."""
+        with self.committed_reader() as reader:
+            return reader.get(name)
 
     def get(self, name: str) -> Agent | None:
         """Get an agent by name."""

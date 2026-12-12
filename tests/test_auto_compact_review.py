@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import asyncio
 import copy
 import json
 from pathlib import Path
@@ -16,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from pinky_daemon import claude_model_settings
 from pinky_daemon.agent_registry import AgentRegistry
+from pinky_daemon.async_settings import run_settings_worker
 from pinky_daemon.streaming_session import StreamingSessionConfig
 from pinky_daemon.tmux_session import TmuxSession
 from pinky_daemon.tmux_transcript import TmuxTranscriptTailer
@@ -115,7 +115,7 @@ async def test_api_preparation_passes_the_resolved_model_to_settings(tmp_path, r
         "_resolved_runtime": lambda _: "claude_sdk",
         "_session_class": construct,
         "SHARED_MCP_ENABLED": False, "Path": Path, "_log": lambda *_: None,
-        "asyncio": asyncio,
+        "run_settings_worker": run_settings_worker,
     }
     bind_function(api_function("_effective_launch_model"), dependencies)
     preparation = api_function("_prepare_streaming_session")

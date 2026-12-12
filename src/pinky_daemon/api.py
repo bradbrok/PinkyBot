@@ -158,6 +158,7 @@ from pinky_daemon.api_models import (
     WriteAgentFileRequest,
 )
 from pinky_daemon.app_store import AppStore
+from pinky_daemon.async_settings import run_settings_worker
 from pinky_daemon.audit_store import AuditStore
 from pinky_daemon.auth import (
     INTERNAL_AGENT_HEADER,
@@ -4161,12 +4162,13 @@ def create_api(
         return candidate
 
     def _live_streaming_disallowed_tools(agent_name: str) -> list[str]:
-        agent = agents.get(agent_name)
-        if not agent or not agent.enabled:
-            raise RuntimeError(f"Agent '{agent_name}' is missing or disabled")
-        return _get_shared_mode_disallowed_tools(
-            agent_name, skills, agent_registry=agents, stored=getattr(agent, "disallowed_tools", [])
-        )
+        with agents.committed_reader() as reader:
+            agent = reader.get(agent_name)
+            if not agent or not agent.enabled:
+                raise RuntimeError(f"Agent '{agent_name}' is missing or disabled")
+            return _get_shared_mode_disallowed_tools(
+                agent_name, skills, agent_registry=reader, stored=agent.disallowed_tools,
+            )
 
     def _refresh_streaming_launch_config(agent_name: str, ss) -> None:
         """Refresh process-launch settings on a retained session object.
@@ -5160,7 +5162,7 @@ def create_api(
         # .claude/settings.json before we spin up the session. No-op for
         # agents whose workspace already has it.
         try:
-            await asyncio.to_thread(
+            await run_settings_worker(
                 agents.ensure_workspace_hooks, agent_name, model=effective_model,
             )
         except Exception as e:

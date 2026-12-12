@@ -99,6 +99,7 @@ from pinky_daemon.api_readiness import (
     render_prompt,
     wait_for_api,
 )
+from pinky_daemon.async_settings import run_settings_worker
 from pinky_daemon.auth_relay import coordinator as _auth_relay
 from pinky_daemon.auth_relay import extract_relay_oauth_url, looks_like_login_wall
 from pinky_daemon.codex_tmux_transcript import _DISCOVERY_SCAN_LIMIT
@@ -4359,7 +4360,7 @@ class TmuxSession(TransportReplacementMixin):
         refresh_policy = getattr(self._config, "disallowed_tools_refresh", None)
         if self._trace_transport_kind == "tmux_claude" and refresh_policy is not None:
             try:
-                self._config.disallowed_tools = await asyncio.to_thread(refresh_policy)
+                self._config.disallowed_tools = await run_settings_worker(refresh_policy)
             except Exception as exc:
                 _log(
                     f"WARN settings deny policy refresh failed for tmux[{self.agent_name}] "
@@ -4479,7 +4480,7 @@ class TmuxSession(TransportReplacementMixin):
         # Project policy stays per-agent even when the user config is shared.
         if self._trace_transport_kind == "tmux_claude":
             try:
-                await asyncio.to_thread(
+                await run_settings_worker(
                     _seed_claude_denied_tools,
                     self.agent_name, cwd, self._config.disallowed_tools,
                 )
@@ -4488,6 +4489,7 @@ class TmuxSession(TransportReplacementMixin):
                     f"WARN settings deny seed failed for tmux[{self.agent_name}] "
                     f"(non-fatal): {e}"
                 )
+            self._check_startup_owner()
 
         # Pulse-v2 idle-prompt gate (task #92) re-arms on every fresh
         # spawn. The new REPL hasn't responded to anything yet, so the
