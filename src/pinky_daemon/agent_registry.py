@@ -9176,9 +9176,9 @@ except Exception as exc:
         stale = dict(input_price=3.0, output_price=15.0, cached_input_price=0.3,
                      cache_write_5m_price=3.75, cache_write_1h_price=6.0)
         if row is not None:
-            for field in added_write_columns:
-                if row[field] == target[field]:
-                    stale[field] = target[field]
+            for column in added_write_columns:
+                if row[column] == target[column]:
+                    stale[column] = target[column]
         corrected = self._correct_model_fields(
             full_id, stale, {field: target[field] for field in stale}, now,
         )
