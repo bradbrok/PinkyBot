@@ -1,7 +1,7 @@
 {
   "schema": "pinky-model-roster/1",
-  "revision": 15,
-  "updated": "2026-11-30",
+  "revision": 16,
+  "updated": "2026-12-13",
   "models": [
     {
       "provider": "anthropic",
@@ -480,9 +480,28 @@
     },
     {
       "provider": "openai",
+      "model_id": "gpt-6.3-astra",
+      "display_name": "GPT-6.3 Astra",
+      "description": "Newest OpenAI flagship (GPT-6.3 family). Frontier reasoning + long-horizon agentic coding. 1.05M context, 128K output. Available via the Responses API.",
+      "tier": "flagship",
+      "context_window": 1050000,
+      "is_1m": true,
+      "pricing": {
+        "input": 8.0,
+        "output": 40.0,
+        "cached_input": 0.4,
+        "cache_write_5m": 10.0,
+        "cache_write_1h": 10.0
+      },
+      "supports_thinking": false,
+      "active": true,
+      "sort_order": 48
+    },
+    {
+      "provider": "openai",
       "model_id": "gpt-6.2-astra",
       "display_name": "GPT-6.2 Astra",
-      "description": "Newest OpenAI flagship (GPT-6.2 family). Frontier reasoning + long-horizon agentic coding. 1.05M context, 128K output. Available via the Responses API.",
+      "description": "Prior OpenAI flagship (GPT-6.2 family). Frontier reasoning + long-horizon agentic coding. 1.05M context, 128K output. Available via the Responses API.",
       "tier": "flagship",
       "context_window": 1050000,
       "is_1m": true,
