@@ -29,6 +29,7 @@ import atexit
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -77,6 +78,24 @@ atexit.register(shutil.rmtree, TEST_CLAUDE_CONFIG_DIR, ignore_errors=True)
 atexit.register(shutil.rmtree, TEST_CLAUDE_SECURESTORAGE_DIR, ignore_errors=True)
 atexit.register(shutil.rmtree, TEST_ANTHROPIC_CONFIG_DIR, ignore_errors=True)
 atexit.register(shutil.rmtree, TEST_CODEX_HOME, ignore_errors=True)
+
+# preflight_ancestor_chains() refuses WAL databases whose ancestor directories
+# are world-writable. The default system tmpdir (/tmp, mode 1777) fails that
+# check; CI avoids this by setting TMPDIR to a private 700 directory before
+# invoking pytest (see ci.yml). For local runs, create a private basetemp here
+# — before _scrub_test_env() overrides HOME — so the same ancestor check passes.
+# This variable is read by pytest_configure and applied only when basetemp was
+# not already supplied by the caller.
+_tmpdir_mode = stat.S_IMODE(os.stat(tempfile.gettempdir(), follow_symlinks=False).st_mode)
+if _tmpdir_mode & 0o022:
+    _real_home = os.path.expanduser("~")  # read before _scrub_test_env changes HOME
+    _PYTEST_PRIVATE_BASETEMP: str | None = tempfile.mkdtemp(
+        prefix="pinky-pytest-base-", dir=_real_home
+    )
+    os.chmod(_PYTEST_PRIVATE_BASETEMP, 0o700)
+    atexit.register(shutil.rmtree, _PYTEST_PRIVATE_BASETEMP, ignore_errors=True)
+else:
+    _PYTEST_PRIVATE_BASETEMP = None
 
 # Repository tests must not inherit live daemon behavior from their invoking
 # shell.  The source tree contains many PINKY_* switches that can select real
@@ -129,8 +148,10 @@ _scrub_test_env()
 
 def pytest_configure(config: pytest.Config) -> None:
     """Register suite-specific opt-in markers."""
-    if config.option.basetemp:
+    if getattr(config.option, "basetemp", None):
         _assert_private_fixture_paths([config.option.basetemp], _LIVE_FIXTURE_ROOTS)
+    elif _PYTEST_PRIVATE_BASETEMP is not None:
+        config.option.basetemp = _PYTEST_PRIVATE_BASETEMP
     config.addinivalue_line(
         "markers",
         "real_auth: test exercises real auth flow — skip conftest auto-cookie patch",
