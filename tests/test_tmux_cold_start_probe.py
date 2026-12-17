@@ -9,8 +9,9 @@ from pinky_daemon import api, tmux_session
 from pinky_daemon.api import create_api
 from pinky_daemon.codex_tmux_session import CodexTmuxSession
 from pinky_daemon.streaming_session import StreamingSessionConfig
-from pinky_daemon.tmux_session import TmuxCommandResult, _TmuxControl
-from pinky_daemon.transport_state import SessionState
+from pinky_daemon.tmux_session import TmuxCommandResult, TmuxSession, _TmuxControl
+from pinky_daemon.transport_state import SessionState, Trigger
+from tests.recovery_test_support import closure_value
 
 MISSING = TmuxCommandResult(1, "", "can't find session: target\n")
 EMPTY = TmuxCommandResult(0, "", "")
@@ -63,14 +64,15 @@ async def startup(boot, tmp_path, monkeypatch):
     send = AsyncMock(return_value={"sent": True})
     monkeypatch.setattr(app.state.broker, "_send_callback", send)
     sessions = []
-    initialize = CodexTmuxSession.__init__
+    initialize = TmuxSession.__init__
 
     def init(session, *args, **kwargs):
-        initialize(session, *args, tmux_control=control, **kwargs)
+        initialize(session, *args, **kwargs)
         _stub_launch(session)
         sessions.append(session)
 
-    monkeypatch.setattr(CodexTmuxSession, "__init__", init)
+    monkeypatch.setattr(tmux_session, "production_tmux_control", lambda *a, **kw: control)
+    monkeypatch.setattr(TmuxSession, "__init__", init)
     try:
         yield app, sessions, send
     finally:
@@ -218,3 +220,128 @@ async def test_runner_error_with_same_message_is_not_retried(boot):
     assert failure.value is error
     control._run.assert_awaited_once()
     sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure,delay,fence", [
+    ("timeout", 1, None),
+    ("timeout", 4, None),
+    ("probe_timeout", 1, None),
+    ("cancel", 1, "PINKY_RESUME_FAILSAFE"),
+    ("cancel", 4, "PINKY_SESSION_CLASS_REBUILD"),
+    ("quiesce", 1, "PINKY_RESUME_FAILSAFE"),
+    ("state", 4, "PINKY_SESSION_CLASS_REBUILD"),
+])
+async def test_interrupted_probe_preserves_peer(
+    startup, boot, tmp_path, monkeypatch, failure, delay, fence,
+):
+    app, sessions, send = startup
+    _, control, sleep = boot
+    broker = app.state.broker
+    if fence:
+        monkeypatch.setenv(fence, "1")
+        # Different registry keys can still produce the same tmux target.
+        app.state.agents.register(
+            "codex-sample", runtime="claude_sdk", transport="tmux",
+            working_dir=str(tmp_path / "other"),
+        )
+    name = "codex-sample" if fence else "sample"
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(seconds):
+        if seconds == delay:
+            waiting.set()
+            await release.wait()
+
+    sleep.side_effect = pause
+    ok = TmuxCommandResult(0, "", "")
+    control.kill_session.return_value = ok
+    probe_error = TimeoutError("retry command expired")
+    control._run.side_effect = (
+        [MISSING, EMPTY] * (1 if delay == 1 else 2) + [MISSING, OTHER, ok]
+        + ([probe_error] if failure == "probe_timeout" else []) + [ok]
+    )
+    debts = closure_value(app, "_candidate_cleanup_debts")
+    first = asyncio.create_task(broker._ensure_session_callback("sample"))
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        candidate, = sessions
+        control.session_name = candidate._session_name
+        if fence:
+            await broker._ensure_session_callback(name)
+        else:
+            create = next(
+                r.endpoint for r in app.routes
+                if r.path == "/agents/{name}/streaming-sessions" and "POST" in r.methods
+            )
+            await create(name=name)
+        peer = broker._streaming[name]["main"]
+        assert peer is not candidate and peer._session_name == candidate._session_name
+        assert peer.state == SessionState.CONNECTED and candidate.state == SessionState.BOOTING
+
+        observed = []
+        disconnect = candidate.disconnect
+
+        async def cleanup(**kwargs):
+            observed.append(debts.get(("sample", "main")))
+            await disconnect(**kwargs)
+
+        candidate.disconnect = cleanup
+        if failure == "timeout":
+            # Expire the real wait_for only after the peer is registered.
+            loop = asyncio.get_running_loop()
+            now = loop.time
+            monkeypatch.setattr(loop, "time", lambda: now() + api.COLD_START_CONNECT_TIMEOUT_SEC + 1)
+        elif failure == "cancel":
+            first.cancel()
+        else:
+            if failure == "quiesce":
+                await candidate._quiesce_recovery_owner()
+            elif failure == "state":
+                sm = candidate._state_machine
+                await sm.transition_complete(
+                    sm._in_flight.owner_token, SessionState.DEAD, trigger=Trigger.BOOT_FAILED,
+                )
+            release.set()
+        error, = await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 5)
+        if failure == "probe_timeout":
+            assert error is probe_error
+        elif failure == "timeout":
+            assert isinstance(error, TimeoutError)
+        elif failure == "cancel":
+            assert isinstance(error, asyncio.CancelledError)
+        else:
+            assert isinstance(error, RuntimeError)
+            assert ("quiescing" if failure == "quiesce" else "interrupted") in str(error)
+        control.kill_session.assert_not_awaited()
+        assert observed == [None] and not debts
+        assert not candidate._spawn_cleanup_debt_path().exists()
+        assert candidate.state == SessionState.DEAD and peer.state == SessionState.CONNECTED
+        assert broker._streaming[name]["main"] is peer and await peer._tmux.has_session()
+        control.new_session.assert_awaited_once()
+        send.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+async def test_rollback_starts_at_new_session(startup, boot, monkeypatch):
+    app, sessions, _ = startup
+    first, control, _ = boot
+    persist = Mock(wraps=tmux_session._persist_tmux_spawn_cleanup_debt)
+    monkeypatch.setattr(tmux_session, "_persist_tmux_spawn_cleanup_debt", persist)
+    control.kill_session.return_value = TmuxCommandResult(0, "", "")
+    control._run.side_effect = [MISSING, EMPTY, MISSING, OTHER] * 2 + [RuntimeError("post-spawn")]
+
+    # Cancel in the last preparation step, then fail a second launch just
+    # after new-session succeeds. Only the second child needs rollback.
+    first._seed_container_home_creds = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await first.connect()
+    control.new_session.assert_not_awaited()
+    before = (persist.call_count, control.kill_session.await_count)
+    with pytest.raises(RuntimeError, match="post-spawn"):
+        await app.state.broker._ensure_session_callback("sample")
+    control.new_session.assert_awaited_once()
+    assert (persist.call_count, control.kill_session.await_count) == (before[0] + 1, before[1] + 1)
+    assert not sessions[0]._spawn_cleanup_debt_path().exists()
+    assert before == (0, 0)
