@@ -87,8 +87,51 @@ def commands(session):
     return [call.args[0] for call in session._tmux._run_raw.await_args_list]
 
 
+async def interrupt_refusal(candidate, first, monkeypatch, release, budget, failure):
+    """Interrupt the losing launch at the real reply or in its cleanup worker."""
+    loop = asyncio.get_running_loop()
+    run = candidate._tmux._run
+
+    async def observe(command, *args, **kwargs):
+        result = await run(command, *args, **kwargs)
+        if command == "new-session":
+            assert result.returncode == 1
+            assert result.stderr.strip() == f"duplicate session: {candidate._session_name}"
+            if failure == "queued_cancel":
+                loop.call_soon(asyncio.current_task().cancel)
+        return result
+
+    monkeypatch.setattr(candidate._tmux, "_run", observe)
+    if failure == "queued_cancel":
+        release.set()
+        return
+
+    cleaning, finish = asyncio.Event(), threading.Event()
+    cancel_env = tm.tmux_launch_env.cancel_env
+
+    def pause_cleanup(scope, nonce):
+        loop.call_soon_threadsafe(cleaning.set)
+        assert finish.wait(10)
+        return cancel_env(scope, nonce)
+
+    monkeypatch.setattr(tm.tmux_launch_env, "cancel_env", pause_cleanup)
+    release.set()
+    try:
+        await asyncio.wait_for(cleaning.wait(), 10)
+        if failure == "cleanup_timeout":
+            budget.reschedule(loop.time())
+        else:
+            first.cancel()
+        # Deliver the timeout or cancellation while the worker is paused.
+        await asyncio.sleep(0)
+    finally:
+        finish.set()
+
+
 @pytest.mark.parametrize("fence", [None, "PINKY_RESUME_FAILSAFE", "PINKY_SESSION_CLASS_REBUILD"])
-@pytest.mark.parametrize("failure", ["cancel", "timeout", "duplicate"])
+@pytest.mark.parametrize("failure", [
+    "cancel", "timeout", "duplicate", "cleanup_cancel", "cleanup_timeout", "queued_cancel",
+])
 async def test_staging_race_preserves_registered_peer(managed, monkeypatch, fence, failure):
     app, sessions, pane = managed
     broker = app.state.broker
@@ -154,12 +197,20 @@ async def test_staging_race_preserves_registered_peer(managed, monkeypatch, fenc
             await disconnect(**kwargs)
 
         candidate.disconnect = cleanup
-        if failure == "cancel":
+        interrupted_refusal = failure in {"cleanup_cancel", "cleanup_timeout", "queued_cancel"}
+        if interrupted_refusal:
+            await interrupt_refusal(
+                candidate, first, monkeypatch, release, budgets[0], failure,
+            )
+        elif failure == "cancel":
             first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
         elif failure == "timeout":
             budgets[0].reschedule(loop.time())
+
+        if failure.endswith("cancel"):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, 10)
+        elif failure.endswith("timeout"):
             with pytest.raises(RuntimeError, match="cold-start timed out") as error:
                 await asyncio.wait_for(first, 10)
             assert isinstance(error.value.__cause__, TimeoutError)
@@ -170,19 +221,21 @@ async def test_staging_race_preserves_registered_peer(managed, monkeypatch, fenc
             assert str(error.value) == (
                 f"tmux new-session failed: rc=1 stderr='duplicate session: {peer._session_name}'"
             )
-        if not fence:
+        if not fence and not interrupted_refusal:
             # Only the outer connect timeout automatically disconnects an
             # unfenced candidate. Exercise that same cleanup decision here.
             await api._disconnect_failed_startup(candidate)
         assert candidate.state == SessionState.DEAD
         assert broker._streaming[peer.agent_name]["main"] is peer
         assert peer.state == SessionState.CONNECTED
-        assert commands(candidate).count("new-session") == int(failure == "duplicate")
+        dispatched = interrupted_refusal or failure == "duplicate"
+        assert commands(candidate).count("new-session") == int(dispatched)
         assert not paths[0].exists()
         assert pane(peer) == before
         assert "kill-session" not in commands(candidate)
         persist.assert_not_called()
-        assert observed == [None] and not debts
+        assert observed == ([] if interrupted_refusal and not fence else [None])
+        assert not debts
         assert not candidate._spawn_cleanup_debt_path().exists()
     finally:
         release.set()
@@ -196,6 +249,8 @@ async def test_staging_race_preserves_registered_peer(managed, monkeypatch, fenc
 @pytest.mark.parametrize("rc, stderr", [
     (1, "command failed"),
     (1, "duplicate session: other"),
+    (1, "warning\nduplicate session: pinky-codex-sample"),
+    (1, "duplicate session: pinky-codex-sample\nwarning"),
     (125, "duplicate session: pinky-codex-sample"),
 ])
 async def test_uncertain_dispatch_failure_reaps_live_child(managed, monkeypatch, rc, stderr):
@@ -321,10 +376,15 @@ async def test_runner_staging_hands_off_once_without_yielding(tmp_path):
         events.append(args[0])
         return await run(*args, **kwargs)
 
+    def observe_reply(result):
+        assert result.ok
+        events.append("reply")
+
     control._run = dispatch
     result = await control.new_session(
-        cwd=str(tmp_path), command="true", env={"TEST": "value"}, before_dispatch=handoff,
+        cwd=str(tmp_path), command="true", env={"TEST": "value"},
+        before_dispatch=handoff, on_dispatch_result=observe_reply,
     )
     await tm._cleanup_launch_env(result.launch_env)
-    assert events == ["handoff", "new-session", "yield"]
+    assert events == ["handoff", "new-session", "reply", "yield"]
     assert len(recorder.tmux_calls) == 1 and not list(tmp_path.rglob("env-*.json"))

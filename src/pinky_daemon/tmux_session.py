@@ -1012,6 +1012,7 @@ class _TmuxControl:
         granted: tuple[str, ...] = (),
         codex_headers: bool = False,
         before_dispatch: Callable[[], None] | None = None,
+        on_dispatch_result: Callable[[TmuxCommandResult], None] | None = None,
     ) -> TmuxCommandResult:
         """Spawn using isolated Python to consume private JSON before shell exec."""
         if self.cleanup_only:
@@ -1091,6 +1092,9 @@ class _TmuxControl:
             if before_dispatch is not None:
                 before_dispatch()
             result = await self._run(*args)
+            # Publish the reply before nonce cleanup can re-raise cancellation.
+            if on_dispatch_result is not None:
+                on_dispatch_result(result)
             if result.ok:
                 result.launch_env = receipt
             else:
@@ -4582,6 +4586,15 @@ class TmuxSession(TransportReplacementMixin):
             # Even a cancelled dispatch may have created a child.
             self._preserve_tmux_on_startup_cleanup = False
 
+        def _on_dispatch_result(result: TmuxCommandResult) -> None:
+            # A peer can claim the name during staging. Only tmux's
+            # explicit refusal proves this dispatch created no child.
+            if (
+                result.returncode == 1
+                and result.stderr.strip() == f"duplicate session: {self._tmux.session_name}"
+            ):
+                self._preserve_tmux_on_startup_cleanup = True
+
         async def _spawn():
             nonlocal launch_env
             # Container is up (started above, outside this umbrella): seed its
@@ -4617,6 +4630,7 @@ class TmuxSession(TransportReplacementMixin):
                 options["codex_headers"] = True
             if self._preserve_tmux_on_startup_cleanup:
                 options["before_dispatch"] = _before_dispatch
+                options["on_dispatch_result"] = _on_dispatch_result
             # Stamp before process creation so even an immediate current-
             # session hook POST is correctly considered fresh.
             session_started_at = time.time()
@@ -4625,14 +4639,6 @@ class TmuxSession(TransportReplacementMixin):
             )
             launch_env = result.launch_env
             if not result.ok:
-                # A peer can claim the name during staging. Only tmux's
-                # explicit refusal proves this dispatch created no child.
-                if (
-                    "before_dispatch" in options
-                    and result.returncode == 1
-                    and result.stderr.strip() == f"duplicate session: {self._tmux.session_name}"
-                ):
-                    self._preserve_tmux_on_startup_cleanup = True
                 raise RuntimeError(
                     f"tmux new-session failed: rc={result.returncode} "
                     f"stderr={result.stderr.strip()!r}"

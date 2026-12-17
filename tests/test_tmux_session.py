@@ -1904,6 +1904,7 @@ async def test_concurrent_cold_start_runs_one_tmux_spawn() -> None:
 
     async def blocking_new_session(
         *, cwd, command, env=None, codex_headers=False, before_dispatch=None,
+        on_dispatch_result=None,
     ):
         nonlocal spawn_count
         assert codex_headers is True
@@ -1912,7 +1913,10 @@ async def test_concurrent_cold_start_runs_one_tmux_spawn() -> None:
         spawn_count += 1
         spawn_started.set()
         await release_spawn.wait()
-        return _ok()
+        result = _ok()
+        if on_dispatch_result is not None:
+            on_dispatch_result(result)
+        return result
 
     tmux.new_session = AsyncMock(side_effect=blocking_new_session)
     ss, _ = _make_session(tmux=tmux)
@@ -1953,13 +1957,17 @@ async def test_concurrent_cold_start_subscriber_raises_on_owner_dead() -> None:
 
     async def failing_new_session(
         *, cwd, command, env=None, codex_headers=False, before_dispatch=None,
+        on_dispatch_result=None,
     ):
         assert codex_headers is True
         if before_dispatch is not None:
             before_dispatch()
         spawn_started.set()
         await release_spawn.wait()
-        return _fail("rc=1")
+        result = _fail("rc=1")
+        if on_dispatch_result is not None:
+            on_dispatch_result(result)
+        return result
 
     tmux.new_session = AsyncMock(side_effect=failing_new_session)
     ss, _ = _make_session(tmux=tmux)
