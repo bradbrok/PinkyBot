@@ -198,7 +198,8 @@ async def test_overflow_during_turn_request_refuses_late_ack(turn, reply_after_o
 
 
 @pytest.mark.parametrize("blocked_drain", [False, True])
-async def test_overflow_after_start_reply_preserves_accepted_wake(turn, blocked_drain):
+@pytest.mark.parametrize("success", [False, True])
+async def test_overflow_after_start_reply_keeps_only_success(turn, blocked_drain, success):
     await turn.begin(thread_only=True)
     if blocked_drain:
         turn.writer.drain = asyncio.Event().wait
@@ -208,10 +209,35 @@ async def test_overflow_after_start_reply_preserves_accepted_wake(turn, blocked_
     pending, = turn.client._pending.values()
     closed = []
     pending.add_done_callback(lambda _: closed.append(turn.client.is_closed))
-    turn.reply(turn={"id": "current"})
+    if success:
+        turn.reply(turn={"id": "current"})
+    else:
+        _feed(turn.reader, {
+            "id": turn.writer.frames()[-1]["id"], "error": {"code": -1, "message": "rejected"},
+        })
     turn.overflow()
     await _settle()
     assert closed == [True]
     result = await asyncio.wait_for(turn.task, 1)
     assert result.failed and "overflow" in result.errors[0]
-    turn.assert_accepted_once()
+    if success:
+        turn.assert_accepted_once()
+    else:
+        assert turn.delivery.result() is False
+        turn.confirm.assert_not_called()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_thread_reply_during_blocked_drain_cannot_submit_after_overflow(turn, resume):
+    turn.writer.drain = asyncio.Event().wait
+    await turn.begin(resume=resume, thread_only=True)
+    turn.reply(thread={"id": "thr"})
+    turn.overflow()
+    await _settle()
+    assert turn.client.is_closed
+    result = await asyncio.wait_for(turn.task, 1)
+    assert result.failed and "overflow" in result.errors[0]
+    assert turn.session.codex_session_id == "thr"
+    assert turn.methods() == ["thread/resume" if resume else "thread/start"]
+    turn.render.assert_not_called()
+    assert turn.delivery.result() is False
