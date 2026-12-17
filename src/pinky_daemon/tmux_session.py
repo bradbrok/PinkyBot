@@ -4345,6 +4345,31 @@ class TmuxSession(TransportReplacementMixin):
         elif len(original.args) == 1 and isinstance(original.args[0], str):
             original.args = (f"{original.args[0]}; {rollback_failure}",)
 
+    async def _probe_before_spawn(self) -> bool:
+        """A restarting server can briefly return an empty session list."""
+        if self.state != SessionState.BOOTING:
+            return await self._tmux.has_session()
+
+        # Only retry the explicit ambiguity raised by has_session. A runner
+        # failure or a change of startup owner must stop this launch.
+        for delay in (1.0, 4.0):
+            try:
+                return await self._tmux.has_session()
+            except RuntimeError as exc:
+                if not str(exc).startswith("tmux has-session failed without verified absence:"):
+                    raise
+                self._check_startup_owner()
+                await _async_sleep(delay)
+                self._check_startup_owner()
+                if self.state != SessionState.BOOTING:
+                    raise
+
+        try:
+            return await self._tmux.has_session()
+        except Exception as exc:
+            _log(f"ERROR tmux[{self.agent_name}] cold-start probe failed: {exc}")
+            raise
+
     async def _spawn_tmux_repl(self) -> None:
         """Spawn the tmux session and the in-pane claude REPL, then start
         the response tailer.
@@ -4421,7 +4446,7 @@ class TmuxSession(TransportReplacementMixin):
         # non-ok kill results are failed preconditions: abort before env
         # construction, trust seeding, or the transport's spawn hook can
         # publish state for a child that will never launch.
-        stale_session = await self._tmux.has_session()
+        stale_session = await self._probe_before_spawn()
         self._check_startup_owner()
         if stale_session:
             _log(
