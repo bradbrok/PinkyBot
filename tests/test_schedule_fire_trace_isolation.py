@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -17,7 +17,6 @@ import pytest
 import pinky_daemon.agent_registry as ar
 import pinky_daemon.schedule_fire_trace as ft
 from pinky_daemon.scheduler import ScheduleWakeReceipt
-from tests._gc_quiet import gc_quiet
 
 
 @pytest.fixture
@@ -154,8 +153,32 @@ def test_trace_write_lock_must_not_delay_authoritative_accept(registry, monkeypa
     slow_trace_accept(registry, monkeypatch, 0.65)
 
 
+@contextmanager
+def exclusive_until_signal(path):
+    """Release on the expected event, with an independent deadlock guard."""
+    signal = threading.Event()
+    expired = threading.Event()
+    with closing(sqlite3.connect(path, timeout=0, check_same_thread=False)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+
+        def unlock():
+            if not signal.wait(10):
+                expired.set()
+            lock.rollback()
+
+        guard = threading.Thread(target=unlock)
+        guard.start()
+        try:
+            yield signal.set, guard.join
+            assert signal.is_set(), "expected signal never arrived"
+        finally:
+            signal.set()
+            guard.join()
+            assert not expired.is_set(), "watchdog released the lock before the expected signal"
+
+
 @pytest.mark.parametrize("endpoint", ["fire-trace", "status"])
-async def test_trace_read_endpoint_must_not_block_event_loop(tmp_path, endpoint):
+async def test_trace_read_endpoint_must_not_block_event_loop(tmp_path, endpoint, monkeypatch):
     from pinky_daemon.api import create_api
     from pinky_daemon.auth import SESSION_COOKIE_NAME, create_session_cookie
 
@@ -163,21 +186,25 @@ async def test_trace_read_endpoint_must_not_block_event_loop(tmp_path, endpoint)
     registry = app.state.agents
     registry.register("review-worker", working_dir=str(tmp_path / "worker"))
     fire(registry)
-    lock = sqlite3.connect(registry._fire_trace.path, timeout=0, check_same_thread=False)
-    timer = threading.Timer(0.30, lock.rollback)
+    loop = asyncio.get_running_loop()
+    trace = registry._fire_trace
+    original = trace._connect
+    read_started = threading.Event()
 
-    async def heartbeat():
-        started = time.monotonic()
-        await asyncio.sleep(0.01)
-        return time.monotonic() - started
+    def connect(**kwargs):
+        if not kwargs.get("timeout") or kwargs.get("setup"):
+            return original(**kwargs)
+        # Each trace read needs a loop callback to proceed. Wait before opening
+        # SQLite so its shorter busy timeout cannot decide the result.
+        with exclusive_until_signal(trace.path) as (release, wait_for_unlock):
+            loop.call_soon_threadsafe(release)
+            wait_for_unlock()
+        read_started.set()
+        return original(**kwargs)
 
     try:
-        # Collect before taking the lock so GC cannot consume its hold interval.
-        with gc_quiet():
-            lock.execute("BEGIN EXCLUSIVE")
-            timer.start()
-            beat = asyncio.create_task(heartbeat())
-            await asyncio.sleep(0)
+        with monkeypatch.context() as patch:
+            patch.setattr(trace, "_connect", connect)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://test",
@@ -186,7 +213,7 @@ async def test_trace_read_endpoint_must_not_block_event_loop(tmp_path, endpoint)
                 },
             ) as client:
                 response = await client.get("/scheduler/" + endpoint)
-            lag = await beat
+            assert read_started.is_set()
             assert response.status_code == 200
             result = response.json()
             assert (
@@ -194,16 +221,8 @@ async def test_trace_read_endpoint_must_not_block_event_loop(tmp_path, endpoint)
                 if endpoint == "fire-trace"
                 else result["fire_trace_24h"]["pending"] == 1
             )
-            assert lag < 0.1, "diagnostic reads blocked the event loop"
     finally:
-        try:
-            if timer.ident is not None:
-                timer.join()
-        finally:
-            try:
-                lock.close()
-            finally:
-                registry.close()
+        registry.close()
 
 
 def test_failure_handoff_must_not_temporarily_hide_failure(registry, monkeypatch):
@@ -518,28 +537,20 @@ def test_idle_trace_scan_must_not_delay_replay_scheduling(registry, monkeypatch)
 
     fire(registry)
     scheduler = AgentScheduler(registry)
-    replay_times = []
-    monkeypatch.setattr(
-        scheduler, "replay_pending_for_agent", lambda name: replay_times.append(time.monotonic())
-    )
-    with gc_quiet():
-        start = time.monotonic()
-        scheduler.notify_agent_idle("review-worker")
-        assert replay_times[-1] - start < 0.1
+    replays = []
+    monkeypatch.setattr(scheduler, "replay_pending_for_agent", replays.append)
+    scheduler.notify_agent_idle("review-worker")
+    assert replays == ["review-worker"]
     assert registry._fire_trace.flush()
-    lock = sqlite3.connect(registry._db_path, timeout=0, check_same_thread=False)
-    lock.execute("BEGIN EXCLUSIVE")
-    timer = threading.Timer(0.65, lock.rollback)
-    timer.start()
-    start = time.monotonic()
-    try:
+
+    with exclusive_until_signal(registry._db_path) as (release, _):
+        def record_replay(name):
+            replays.append(name)
+            release()
+
+        monkeypatch.setattr(scheduler, "replay_pending_for_agent", record_replay)
         scheduler.notify_agent_idle("review-worker")
-    finally:
-        timer.join()
-        lock.close()
-    delay = replay_times[-1] - start
-    print("IDLE_TRACE_SCAN", {"replay_scheduling_seconds": delay})
-    assert delay < 0.5, "trace-only pending-row scan delayed scheduling the real replay"
+        assert replays == ["review-worker", "review-worker"]
 
 
 def test_trace_storage_has_own_file_and_read_only_ledger(registry):
