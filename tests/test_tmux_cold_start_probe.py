@@ -32,7 +32,13 @@ def boot(tmp_path, monkeypatch):
     socket.touch()
     control = _TmuxControl("target", socket_path=str(socket))
     control._run = AsyncMock()
-    control.new_session = AsyncMock(return_value=TmuxCommandResult(0, "", ""))
+
+    def dispatch(*, before_dispatch=None, **kwargs):
+        if before_dispatch is not None:
+            before_dispatch()
+        return TmuxCommandResult(0, "", "")
+
+    control.new_session = AsyncMock(side_effect=dispatch)
     control.kill_session = AsyncMock()
     session = CodexTmuxSession(
         StreamingSessionConfig(agent_name="sample", working_dir=str(tmp_path)),

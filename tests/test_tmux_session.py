@@ -1897,9 +1897,13 @@ async def test_concurrent_cold_start_runs_one_tmux_spawn() -> None:
     spawn_started = asyncio.Event()
     spawn_count = 0
 
-    async def blocking_new_session(*, cwd, command, env=None, codex_headers=False):
-        assert codex_headers is True
+    async def blocking_new_session(
+        *, cwd, command, env=None, codex_headers=False, before_dispatch=None,
+    ):
         nonlocal spawn_count
+        assert codex_headers is True
+        if before_dispatch is not None:
+            before_dispatch()
         spawn_count += 1
         spawn_started.set()
         await release_spawn.wait()
@@ -1942,8 +1946,12 @@ async def test_concurrent_cold_start_subscriber_raises_on_owner_dead() -> None:
     release_spawn = asyncio.Event()
     spawn_started = asyncio.Event()
 
-    async def failing_new_session(*, cwd, command, env=None, codex_headers=False):
+    async def failing_new_session(
+        *, cwd, command, env=None, codex_headers=False, before_dispatch=None,
+    ):
         assert codex_headers is True
+        if before_dispatch is not None:
+            before_dispatch()
         spawn_started.set()
         await release_spawn.wait()
         return _fail("rc=1")
