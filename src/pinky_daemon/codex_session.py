@@ -1611,6 +1611,10 @@ class CodexSession(TransportReplacementMixin):
                 result.thread_id = thread_id
                 self._pending_resume_handle_update = thread_id
 
+            # The reader may have seen a thread reply and then overflowed
+            # before this coroutine resumed. Preserve the deferred prompt.
+            if self._turn_done.done():
+                self._turn_done.result()
             if not api_allows_submission(self._config, "codex-app-server"):
                 raise RuntimeError("API listener stopped; app-server prompt refused")
             prompt = render_prompt(prompt)
@@ -1621,18 +1625,9 @@ class CodexSession(TransportReplacementMixin):
             effort = self._appserver_effort()
             if effort:
                 turn_params["effort"] = effort
-            # Overflow or transport loss can end the wait even if the server
-            # never replies. Never submit this prompt a second time.
-            start = asyncio.create_task(request("turn/start", turn_params))
-            try:
-                await asyncio.wait((start, self._turn_done), return_when=asyncio.FIRST_COMPLETED)
-                if not start.done():
-                    await self._turn_done  # propagate the transport failure
-                started = start.result()
-            finally:
-                if not start.done():
-                    start.cancel()
-                    await asyncio.gather(start, return_exceptions=True)
+            # Stay in the submitting task from the gate to the write and
+            # from the reply to the durable receipt.
+            started = await request("turn/start", turn_params)
             self._appserver_turn_id = ((started or {}).get("turn") or {}).get("id")
             # Successful turn/start response is the app-server's exact prompt
             # acceptance edge. Thread start/resume alone is not sufficient.
@@ -1720,15 +1715,10 @@ class CodexSession(TransportReplacementMixin):
             self._active_turn_result = None
             self._finish_early_events()
             self._appserver_turn_id = None
-            if (
-                self._turn_done is not None
-                and self._turn_done.done()
-                and not self._turn_done.cancelled()
-            ):
-                # If closure raced a still-pending thread/start or turn/start,
-                # that RPC exception wins the catch path. Retrieve the closure
-                # future's exception too so the independently signalled edge
-                # cannot become an unobserved-future warning.
+            if not self._turn_done.done():
+                self._turn_done.cancel()
+            elif not self._turn_done.cancelled():
+                # Transport failure can also have reached us via the RPC.
                 self._turn_done.exception()
             self._turn_done = None
 
@@ -1788,9 +1778,12 @@ class CodexSession(TransportReplacementMixin):
                 self._appserver_execution_observed = True
             if self._early_turn_events is not None:
                 if len(self._early_turn_events) >= APP_SERVER_EARLY_EVENT_LIMIT:
-                    self._turn_done.set_exception(CodexAppServerError(
-                        "app-server turn notification buffer overflow"
-                    ))
+                    error = CodexAppServerError("app-server turn notification buffer overflow")
+                    self._turn_done.set_exception(error)
+                    # The outstanding request could be either thread RPC
+                    # or turn/start. Wake it even when no reply is coming.
+                    if self._app_client is not None:
+                        self._app_client.fail_transport(error)
                 else:
                     self._early_turn_events.append((method, params, turn_id))
                 return

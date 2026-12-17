@@ -168,7 +168,7 @@ class CodexAppServerClient:
                 # A timed-out drain leaves delivery ambiguous at the byte
                 # boundary. Retire the transport so buffered frame remnants
                 # cannot wedge or corrupt a later request on this connection.
-                self._latch_transport_closed(CodexAppServerError("connection closed"))
+                self.fail_transport(CodexAppServerError("connection closed"))
                 try:
                     self._writer.close()
                 except Exception:  # noqa: BLE001 — latch is already terminal
@@ -230,7 +230,7 @@ class CodexAppServerClient:
             raise
         except Exception as exc:  # noqa: BLE001 — normalize write-side death
             close_error = CodexAppServerError("connection closed")
-            self._latch_transport_closed(close_error)
+            self.fail_transport(close_error)
             raise close_error from exc
         finally:
             cleanup = []
@@ -262,7 +262,7 @@ class CodexAppServerClient:
             self._log(f"codex-app-server: read loop error: {exc}")
         finally:
             close_error = CodexAppServerError("connection closed")
-            self._latch_transport_closed(close_error)
+            self.fail_transport(close_error)
 
     async def _dispatch(self, msg: dict) -> None:
         mid = msg.get("id")
@@ -320,8 +320,8 @@ class CodexAppServerClient:
                 fut.set_exception(exc)
         self._pending.clear()
 
-    def _latch_transport_closed(self, exc: CodexAppServerError) -> None:
-        """Publish one terminal transport edge to requests and the session."""
+    def fail_transport(self, exc: CodexAppServerError) -> None:
+        """Fail outstanding RPCs, refuse new writes and notify the session once."""
         unexpected_close = not self._closed
         if unexpected_close:
             self._closed = True
