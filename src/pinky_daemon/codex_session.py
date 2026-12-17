@@ -68,9 +68,10 @@ from pinky_daemon.turn_response import TurnResponse
 from pinky_daemon.wake_prompt import WakeReason
 
 APP_SERVER_INIT_TIMEOUT = 20.0
-# turn/start normally replies immediately. Allow 256 early frames for a burst
-# of items and deltas. Blocking the reader here would also block the reply.
-APP_SERVER_EARLY_EVENT_LIMIT = 256
+# After an event-loop stall the reader can consume the start reply and several
+# seconds of deltas before the waiting task runs. Allow 4096 frames to cover
+# bursts well beyond 100 deltas/s for 5s without ever blocking the reader.
+APP_SERVER_EARLY_EVENT_LIMIT = 4096
 APP_SERVER_TERMINAL_STREAM_TIMEOUT = 5.0
 # Permit one cancellation-resistant survivor while the newest generation runs.
 # Further deliveries are dropped loudly until a retained callback truly exits;
@@ -1566,6 +1567,9 @@ class CodexSession(TransportReplacementMixin):
                             or result.tool_uses or result.text_parts or not operation.claim(evidence)):
                         raise
                     recovery_evidence = evidence
+                    # Usage and errors from the rejected thread belong to it,
+                    # even when they carry no turn ID.
+                    self._early_turn_events.clear()
                     self._resume_rejected_thread_id = requested_id
                     await self._emit_stream_event(operation.event(
                         "resume_fallback_attempted", evidence, self.agent_name, self._config.label,
@@ -1780,7 +1784,8 @@ class CodexSession(TransportReplacementMixin):
                 return
             if self._turn_done is None or self._turn_done.done():
                 return
-            self._appserver_execution_observed = True
+            if method.startswith(("turn/", "item/")):
+                self._appserver_execution_observed = True
             if self._early_turn_events is not None:
                 if len(self._early_turn_events) >= APP_SERVER_EARLY_EVENT_LIMIT:
                     self._turn_done.set_exception(CodexAppServerError(
