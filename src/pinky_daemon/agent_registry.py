@@ -2233,7 +2233,8 @@ class AgentRegistry:
                 ON buzz_inbound_events(agent, delivery_status, event_created_at);
         """)
         self._db.commit()
-        self._signing_keys.ensure_schema()
+        with self._write_guard():
+            self._signing_keys.ensure_schema()
         self._migrate()
 
     def _migrate(self) -> None:
@@ -2620,17 +2621,21 @@ class AgentRegistry:
         self._seed_models(added_write_columns=added_write_columns)
         self._validate_model_catalog()
 
-    def _seed_verified_contacts(self, *, _commit: bool = True) -> None:
+    def _seed_verified_contacts(self) -> None:
+        if self._write_verified_contacts(commit=True):
+            _log("agent_registry: seeded verified owner contact")
+
+    def _write_verified_contacts(self, *, commit: bool) -> bool:
         """Install caller-specified contacts for a finalized registration."""
         marker = "migration:verified_contacts_brad_owner_seed_v1"
         if self.get_setting(marker) == "1":
-            return
+            return False
         if self._db.execute(
             "SELECT 1 FROM agents "
             "WHERE name='barsik' AND registration_finalized=1"
         ).fetchone() is None:
-            return
-        try:
+            return False
+        with self._write_guard():
             cursor = self._db.execute(
                 """INSERT INTO verified_contacts
                    (agent_name, platform, principal, name, role, added_at)
@@ -2648,32 +2653,25 @@ class AgentRegistry:
                    ON CONFLICT(key) DO UPDATE SET value='1'""",
                 (marker,),
             )
-            if _commit:
+            if commit:
                 self._db.commit()
-        except Exception:
-            if _commit:
-                self._db.rollback()
-            raise
-        if cursor.rowcount:
-            _log("agent_registry: seeded barsik Buzz owner verified contact")
+        return bool(cursor.rowcount)
 
     def finalize_registration(self, name: str) -> None:
         """Atomically finalize registration and publish its bootstrap state."""
         name = _validate_agent_name(name)
-        with self._rmw_lock:
-            try:
-                self._db.execute("BEGIN IMMEDIATE")
-                cursor = self._db.execute(
-                    "UPDATE agents SET registration_finalized=1 WHERE name=?",
-                    (name,),
-                )
-                if cursor.rowcount == 0:
-                    raise KeyError(f"Agent '{name}' not found")
-                self._seed_verified_contacts(_commit=False)
-                self._db.commit()
-            except Exception:
-                self._db.rollback()
-                raise
+        with self._write_guard():
+            self._db.execute("BEGIN IMMEDIATE")
+            cursor = self._db.execute(
+                "UPDATE agents SET registration_finalized=1 WHERE name=?",
+                (name,),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(f"Agent '{name}' not found")
+            seeded = self._write_verified_contacts(commit=False)
+            self._db.commit()
+        if seeded:
+            _log("agent_registry: seeded verified owner contact")
 
     def _backfill_runtime_from_provider_url(self) -> None:
         """One-shot migration from legacy provider_url runtime selection."""
@@ -3612,7 +3610,7 @@ except Exception as exc:
             if updates:
                 updates["updated_at"] = time.time()
                 set_clause = ", ".join(f"{key}=?" for key in updates)
-                try:
+                with self._write_guard():
                     if soul_changed:
                         self._insert_soul_version_uncommitted(
                             name,
@@ -3625,10 +3623,6 @@ except Exception as exc:
                     )
                     if _commit:
                         self._db.commit()
-                except Exception:
-                    if _commit:
-                        self._db.rollback()
-                    raise
 
         updated = self.get(name)
         if not updated:  # Defensive against a concurrent delete.
@@ -4056,7 +4050,8 @@ except Exception as exc:
 
     def get_or_create_signing_key(self, agent_name: str) -> str:
         """Return the agent's per-agent signing key, generating one on first use."""
-        return self._signing_keys.get_or_create_signing_key(agent_name)
+        with self._write_guard():
+            return self._signing_keys.get_or_create_signing_key(agent_name)
 
     def get_signing_key(self, agent_name: str) -> str | None:
         """Return the agent's signing key if one exists (no generation)."""
@@ -4196,7 +4191,7 @@ except Exception as exc:
         )
         now = time.time()
         status = "active" if enabled else "disabled"
-        with self._rmw_lock:
+        with self._write_guard():
             existing = self._db.execute(
                 "SELECT pubkey, relay_url, community_id, relay_signing_pubkey, tos_receipt, "
                 "tos_approved_by, tos_approved_at, tos_approval_ref "
@@ -4287,7 +4282,6 @@ except Exception as exc:
                 if _commit:
                     self._db.commit()
             except sqlite3.IntegrityError as exc:
-                self._db.rollback()
                 raise ValueError("Buzz identity conflicts with an existing binding") from exc
         result = self.get_buzz_identity(agent)
         if result is None:  # pragma: no cover - defensive after successful write
@@ -4392,12 +4386,11 @@ except Exception as exc:
 
     def disable_buzz_identity(self, agent_name: str) -> bool:
         """Owner-control lifecycle operation; encrypted material remains recoverable."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE buzz_identities SET enabled=0, status='disabled', "
             "last_error='', updated_at=? WHERE agent=?",
             (time.time(), agent_name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     # ── Buzz inbound authorization + durable delivery (#541 inc2) ─────
@@ -4476,7 +4469,7 @@ except Exception as exc:
             configured_at = float(prior_policy[1]) if same_owner else now
             owner_seen = float(prior_policy[2]) if same_owner else 0.0
             silence_notified = float(prior_policy[3]) if same_owner else 0.0
-            try:
+            with self._write_guard():
                 self._db.execute(
                     """INSERT INTO buzz_inbound_policies
                        (agent, community_id, relay_url, owner_pubkey,
@@ -4558,9 +4551,6 @@ except Exception as exc:
                 )
                 if _commit:
                     self._db.commit()
-            except Exception:
-                self._db.rollback()
-                raise
         policy = self.get_buzz_inbound_policy(agent_name)
         if policy is None:  # pragma: no cover - defensive after successful transaction
             raise RuntimeError("Buzz inbound policy write did not persist")
@@ -4602,9 +4592,11 @@ except Exception as exc:
                     owner_actor=owner_actor,
                     _commit=False,
                 )
-                self._db.commit()
-            except Exception:
-                self._db.rollback()
+                with self._write_guard():
+                    self._db.commit()
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.rollback()
                 raise
         return identity, policy
 
@@ -4690,7 +4682,7 @@ except Exception as exc:
         """Admit one relay-notified membership into the scoped inbound gate."""
         channel = _validate_buzz_channel_id(channel_id)
         clean_label = _validate_buzz_annotation(label, field_name="channel label", limit=80)
-        with self._rmw_lock:
+        with self._write_guard():
             policy = self._db.execute(
                 """SELECT 1 FROM buzz_inbound_policies
                    WHERE agent=? AND community_id=? AND relay_url=?""",
@@ -4725,7 +4717,7 @@ except Exception as exc:
     ) -> bool:
         """Revoke a relay-notified membership and any undelivered channel rows."""
         channel = _validate_buzz_channel_id(channel_id)
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """DELETE FROM buzz_inbound_channels
                    WHERE agent=? AND community_id=? AND relay_url=? AND channel_id=?""",
@@ -4764,7 +4756,7 @@ except Exception as exc:
     def note_buzz_inbound_principal_seen(
         self, agent_name: str, community_id: str, pubkey: str, seen_at: float
     ) -> None:
-        with self._rmw_lock:
+        with self._write_guard():
             self._db.execute(
                 """UPDATE buzz_inbound_principals
                    SET last_seen_at=MAX(last_seen_at, ?)
@@ -4809,11 +4801,10 @@ except Exception as exc:
     def mark_buzz_owner_silence_notified(
         self, agent_name: str, *, notified_at: float | None = None
     ) -> None:
-        self._db.execute(
+        self._execute_write(
             "UPDATE buzz_inbound_policies SET owner_silence_notified_at=? WHERE agent=?",
             (time.time() if notified_at is None else float(notified_at), agent_name),
         )
-        self._db.commit()
 
     def begin_buzz_inbound_event_delivery(
         self,
@@ -4831,7 +4822,7 @@ except Exception as exc:
         author = _validate_buzz_pubkey(event.get("pubkey", ""))
         payload = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         now = time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             row = self._db.execute(
                 "SELECT delivery_status, claimed_at FROM buzz_inbound_events "
                 "WHERE agent=? AND event_id=?",
@@ -4896,30 +4887,27 @@ except Exception as exc:
 
     def reset_buzz_inbound_event_claims_after_restart(self) -> int:
         """Release claims whose owning daemon process can no longer exist."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             """UPDATE buzz_inbound_events SET claimed_at=0
                WHERE delivery_status='pending' AND claimed_at!=0"""
         )
-        self._db.commit()
         return cursor.rowcount
 
     def mark_buzz_inbound_event_delivered(self, agent_name: str, event_id: str) -> None:
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             """UPDATE buzz_inbound_events
                SET delivery_status='delivered', delivered_at=?, last_error='', event_json=''
                WHERE agent=? AND event_id=? AND delivery_status='pending'""",
             (now, agent_name, event_id),
         )
-        self._db.commit()
 
     def mark_buzz_inbound_event_retry(self, agent_name: str, event_id: str, reason: str) -> None:
-        self._db.execute(
+        self._execute_write(
             """UPDATE buzz_inbound_events SET claimed_at=0, last_error=?
                WHERE agent=? AND event_id=? AND delivery_status='pending'""",
             (str(reason or "delivery_failed")[:160], agent_name, event_id),
         )
-        self._db.commit()
 
     def get_buzz_subscription_since(self, agent_name: str, *, now: float | None = None) -> int:
         row = self._db.execute(
@@ -4945,7 +4933,7 @@ except Exception as exc:
         liveness = float(liveness_at) if liveness_at is not None else None
         event = float(event_at) if event_at is not None else None
         status_value = str(status or "unknown")[:40] if status is not None else None
-        self._db.execute(
+        self._execute_write(
             """UPDATE buzz_inbound_policies
                SET status=COALESCE(?, status), last_error=?,
                    last_connect_at=COALESCE(MAX(last_connect_at, ?), last_connect_at),
@@ -4961,7 +4949,6 @@ except Exception as exc:
                 agent_name,
             ),
         )
-        self._db.commit()
 
     def list(self, *, parent: str = "", group: str = "", enabled_only: bool = False,
              include_retired: bool = False) -> list[Agent]:
@@ -4996,11 +4983,10 @@ except Exception as exc:
     def retire(self, name: str) -> bool:
         """Retire an agent (soft delete). Preserves all data."""
         now = time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE agents SET status='retired', enabled=0, retired_at=?, updated_at=? WHERE name=?",
             (now, now, name),
         )
-        self._db.commit()
         if cursor.rowcount > 0:
             _log(f"agents: retired {name}")
             return True
@@ -5009,11 +4995,10 @@ except Exception as exc:
     def restore(self, name: str) -> bool:
         """Restore a retired agent back to active."""
         now = time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE agents SET status='active', enabled=1, retired_at=0, updated_at=? WHERE name=?",
             (now, name),
         )
-        self._db.commit()
         if cursor.rowcount > 0:
             _log(f"agents: restored {name}")
             return True
@@ -5022,19 +5007,17 @@ except Exception as exc:
     def stamp_last_seen(self, name: str, ts: float | None = None) -> None:
         """Server-side presence: stamp agents.last_seen_at. Agent-agnostic."""
         ts = ts if ts is not None else time.time()
-        self._db.execute("UPDATE agents SET last_seen_at = ? WHERE name = ?", (ts, name))
-        self._db.commit()
+        self._execute_write("UPDATE agents SET last_seen_at = ? WHERE name = ?", (ts, name))
 
     def set_working_status(self, name: str, status: str) -> bool:
         """Update an agent's working status (idle, working, offline)."""
         if status not in ("idle", "working", "offline"):
             return False
         now = time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE agents SET working_status=?, working_status_updated_at=? WHERE name=?",
             (status, now, name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def delete(self, name: str) -> bool:
@@ -5074,11 +5057,10 @@ except Exception as exc:
     def add_directive(self, agent_name: str, directive: str, *, priority: int = 0) -> AgentDirective:
         """Add a directive to an agent."""
         now = time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "INSERT INTO agent_directives (agent_name, directive, priority, active, created_at) VALUES (?, ?, ?, 1, ?)",
             (agent_name, directive, priority, now),
         )
-        self._db.commit()
         return AgentDirective(
             id=cursor.lastrowid,
             agent_name=agent_name,
@@ -5103,20 +5085,18 @@ except Exception as exc:
 
     def remove_directive(self, directive_id: int, *, agent_name: str) -> bool:
         """Remove a directive."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "DELETE FROM agent_directives WHERE id=? AND agent_name=?",
             (directive_id, agent_name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def toggle_directive(self, directive_id: int, active: bool, *, agent_name: str) -> bool:
         """Enable/disable a directive."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE agent_directives SET active=? WHERE id=? AND agent_name=?",
             (int(active), directive_id, agent_name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def build_system_prompt(
@@ -5346,17 +5326,13 @@ except Exception as exc:
     ) -> int:
         """Durably snapshot replaced content before a non-DB mutation."""
         agent_name = _validate_agent_name(agent_name)
-        with self._rmw_lock:
-            try:
-                version_id = self._insert_soul_version_uncommitted(
-                    agent_name,
-                    content,
-                    source=source,
-                )
-                self._db.commit()
-            except Exception:
-                self._db.rollback()
-                raise
+        with self._write_guard():
+            version_id = self._insert_soul_version_uncommitted(
+                agent_name,
+                content,
+                source=source,
+            )
+            self._db.commit()
         return version_id
 
     def save_soul_version(self, agent_name: str, content: str, source: str = "unknown") -> int:
@@ -5365,28 +5341,24 @@ except Exception as exc:
         Sources: 'ui', 'agent', 'spawn', 'refresh', 'api'
         """
         agent_name = _validate_agent_name(agent_name)
-        with self._rmw_lock:
-            try:
-                # Spawn publication records the installed content after writing.
-                # Keep that historical deduplication contract; mutation snapshots
-                # use _insert_soul_version_uncommitted so every actual replacement
-                # gets an audit row even when the same content appeared previously.
-                latest = self.get_soul_versions(agent_name, limit=1)
-                if latest:
-                    full = self.get_soul_version(agent_name, latest[0]["id"])
-                    if full and full["content"] == content:
-                        return latest[0]["id"]
+        with self._write_guard():
+            # Spawn publication records the installed content after writing.
+            # Keep that historical deduplication contract; mutation snapshots
+            # use _insert_soul_version_uncommitted so every actual replacement
+            # gets an audit row even when the same content appeared previously.
+            latest = self.get_soul_versions(agent_name, limit=1)
+            if latest:
+                full = self.get_soul_version(agent_name, latest[0]["id"])
+                if full and full["content"] == content:
+                    return latest[0]["id"]
 
-                version_id = self._insert_soul_version_uncommitted(
-                    agent_name,
-                    content,
-                    source=source,
-                )
-                self._db.commit()
-                return version_id
-            except Exception:
-                self._db.rollback()
-                raise
+            version_id = self._insert_soul_version_uncommitted(
+                agent_name,
+                content,
+                source=source,
+            )
+            self._db.commit()
+            return version_id
 
     def get_soul_versions(self, agent_name: str, limit: int = 20) -> list[dict]:
         """List soul versions for an agent, newest first."""
@@ -7085,7 +7057,7 @@ except Exception as exc:
         """Record a heartbeat for an agent."""
         now = time.time()
         meta_json = json.dumps(metadata or {})
-        self._db.execute(
+        self._execute_write(
             """INSERT INTO agent_heartbeats
                (agent_name, session_id, timestamp, status, context_pct, message_count, metadata,
                 notes, latency_ms)
@@ -7093,16 +7065,14 @@ except Exception as exc:
             (agent_name, session_id, now, status, context_pct, message_count, meta_json,
              notes, latency_ms),
         )
-        self._db.commit()
 
         # Prune old heartbeats (keep last 100 per agent)
-        self._db.execute(
+        self._execute_write(
             """DELETE FROM agent_heartbeats WHERE agent_name=? AND id NOT IN
                (SELECT id FROM agent_heartbeats WHERE agent_name=?
                 ORDER BY timestamp DESC LIMIT 100)""",
             (agent_name, agent_name),
         )
-        self._db.commit()
 
         return AgentHeartbeat(
             agent_name=agent_name, session_id=session_id,
@@ -7135,14 +7105,13 @@ except Exception as exc:
         Returns the inserted event row id.
         """
         now = time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             """INSERT INTO effort_drift_events
                (agent_name, session_id, expected, actual, tool_name, strict, timestamp)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (agent_name, session_id, expected, actual, tool_name,
              int(bool(strict)), now),
         )
-        self._db.commit()
 
         # Mirror to heartbeat notes so it shows up in normal observability.
         # Don't let heartbeat failure break the drift recording.
@@ -7349,20 +7318,21 @@ except Exception as exc:
     def set_streaming_session_id(self, agent_name: str, session_id: str, label: str = "main") -> None:
         """Persist the streaming session ID for an agent label."""
         now = time.time()
-        self._db.execute(
-            """INSERT INTO streaming_session_labels (agent_name, label, session_id, updated_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(agent_name, label) DO UPDATE SET
-                   session_id=excluded.session_id,
-                   updated_at=excluded.updated_at""",
-            (agent_name, label, session_id, now),
-        )
-        if label == "main":
+        with self._write_guard():
             self._db.execute(
-                "UPDATE agents SET streaming_session_id=? WHERE name=?",
-                (session_id, agent_name),
+                """INSERT INTO streaming_session_labels (agent_name, label, session_id, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(agent_name, label) DO UPDATE SET
+                       session_id=excluded.session_id,
+                       updated_at=excluded.updated_at""",
+                (agent_name, label, session_id, now),
             )
-        self._db.commit()
+            if label == "main":
+                self._db.execute(
+                    "UPDATE agents SET streaming_session_id=? WHERE name=?",
+                    (session_id, agent_name),
+                )
+            self._db.commit()
 
     def list_streaming_session_ids(self, agent_name: str) -> list[dict]:
         """List persisted streaming session IDs for an agent."""
@@ -7445,13 +7415,12 @@ except Exception as exc:
         command: str = "", args: str = "[]", url: str = "", env: str = "{}",
     ) -> int:
         """Add a custom MCP server for an agent. Returns the row ID."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             """INSERT INTO agent_mcp_servers
                (agent_name, server_name, server_type, command, args, url, env, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (agent_name, server_name, server_type, command, args, url, env, time.time()),
         )
-        self._db.commit()
         return cursor.lastrowid
 
     def update_mcp_server(self, agent_name: str, server_name: str, **kwargs) -> bool:
@@ -7462,20 +7431,18 @@ except Exception as exc:
             return False
         set_clause = ", ".join(f"{k}=?" for k in updates)
         values = list(updates.values()) + [agent_name, server_name]
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             f"UPDATE agent_mcp_servers SET {set_clause} WHERE agent_name=? AND server_name=?",
             values,
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def delete_mcp_server(self, agent_name: str, server_name: str) -> bool:
         """Delete a custom MCP server. Returns True if found."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "DELETE FROM agent_mcp_servers WHERE agent_name=? AND server_name=?",
             (agent_name, server_name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def toggle_mcp_server(self, agent_name: str, server_name: str, enabled: bool) -> bool:
@@ -7499,7 +7466,7 @@ except Exception as exc:
         session can pick up where it left off.
         """
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             """INSERT INTO agent_contexts
                (agent_name, task, context, notes, blockers, priority_items,
                 wake_action, metadata, updated_at, updated_by)
@@ -7514,7 +7481,6 @@ except Exception as exc:
              json.dumps(blockers or []), json.dumps(priority_items or []),
              wake_action, json.dumps(metadata or {}), now, updated_by),
         )
-        self._db.commit()
         _log(f"agents: saved context for {agent_name}")
         return self.get_context(agent_name)  # type: ignore
 
@@ -7537,10 +7503,9 @@ except Exception as exc:
 
     def clear_context(self, agent_name: str) -> bool:
         """Clear the continuation context after it's been consumed."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "DELETE FROM agent_contexts WHERE agent_name=?", (agent_name,),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def bump_context_updated_at(
@@ -7561,11 +7526,10 @@ except Exception as exc:
         UPDATE here keeps the persistence layer ownership clean.
         """
         when = ts if ts is not None else time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE agent_contexts SET updated_at=? WHERE agent_name=?",
             (when, agent_name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     # ── Approved Users ─────────────────────────────────────
@@ -7576,28 +7540,29 @@ except Exception as exc:
     ) -> ApprovedUser:
         """Approve a Telegram user for an agent (insert or update to approved)."""
         now = time.time()
-        self._db.execute(
-            """INSERT INTO approved_users
-               (agent_name, chat_id, display_name, status, approved_by, created_at, updated_at)
-               VALUES (?, ?, ?, 'approved', ?, ?, ?)
-               ON CONFLICT (agent_name, chat_id)
-               DO UPDATE SET status='approved',
-                            display_name=COALESCE(
-                                NULLIF(excluded.display_name, ''),
-                                approved_users.display_name),
-                            approved_by=excluded.approved_by, updated_at=excluded.updated_at,
-                            slack_auto_member_ids=NULL, slack_auto_checked_at=NULL""",
-            (agent_name, chat_id, display_name, approved_by, now, now),
-        )
-        # Approval state and its durable notification aggregate must transition
-        # together regardless of caller (API, owner command, or migration).
-        self._db.execute(
-            """UPDATE approval_requests
-               SET gate_state='approved', next_retry_at=0, updated_at=?
-               WHERE agent_name=? AND chat_id=?""",
-            (now, agent_name, chat_id),
-        )
-        self._db.commit()
+        with self._write_guard():
+            self._db.execute(
+                """INSERT INTO approved_users
+                   (agent_name, chat_id, display_name, status, approved_by, created_at, updated_at)
+                   VALUES (?, ?, ?, 'approved', ?, ?, ?)
+                   ON CONFLICT (agent_name, chat_id)
+                   DO UPDATE SET status='approved',
+                                display_name=COALESCE(
+                                    NULLIF(excluded.display_name, ''),
+                                    approved_users.display_name),
+                                approved_by=excluded.approved_by, updated_at=excluded.updated_at,
+                                slack_auto_member_ids=NULL, slack_auto_checked_at=NULL""",
+                (agent_name, chat_id, display_name, approved_by, now, now),
+            )
+            # Approval state and its durable notification aggregate must transition
+            # together regardless of caller (API, owner command, or migration).
+            self._db.execute(
+                """UPDATE approval_requests
+                   SET gate_state='approved', next_retry_at=0, updated_at=?
+                   WHERE agent_name=? AND chat_id=?""",
+                (now, agent_name, chat_id),
+            )
+            self._db.commit()
         _log(f"agents: approved user {chat_id} for {agent_name}")
         row = self._db.execute(
             "SELECT id, agent_name, chat_id, display_name, status, approved_by, timezone, created_at, updated_at "
@@ -7855,11 +7820,10 @@ except Exception as exc:
     def set_user_timezone(self, agent_name: str, chat_id: str, timezone: str) -> bool:
         """Set a user's timezone (IANA format, e.g. 'America/Los_Angeles')."""
         now = time.time()
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE approved_users SET timezone=?, updated_at=? WHERE agent_name=? AND chat_id=?",
             (timezone, now, agent_name, chat_id),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def get_user_display_name(self, agent_name: str, chat_id: str) -> str:
@@ -7875,14 +7839,13 @@ except Exception as exc:
     ) -> ApprovedUser:
         """Add a user as pending (unknown sender first contact)."""
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             """INSERT INTO approved_users
                (agent_name, chat_id, display_name, status, approved_by, created_at, updated_at)
                VALUES (?, ?, ?, 'pending', 'auto', ?, ?)
                ON CONFLICT (agent_name, chat_id) DO NOTHING""",
             (agent_name, chat_id, display_name, now, now),
         )
-        self._db.commit()
         _log(f"agents: added pending user {chat_id} ({display_name}) for {agent_name}")
         row = self._db.execute(
             "SELECT id, agent_name, chat_id, display_name, status, approved_by, timezone, created_at, updated_at "
@@ -7914,12 +7877,13 @@ except Exception as exc:
         context on approval. ``slack_envelope`` optionally preserves Slack
         sender metadata, event identity and thread context for the header.
         """
-        cursor = self._queue_pending_message_uncommitted(
-            agent_name=agent_name, platform=platform, chat_id=chat_id,
-            sender_name=sender_name, content=content, reply_chat_id=reply_chat_id,
-            is_group=is_group, sender_id=sender_id, slack_envelope=slack_envelope,
-        )
-        self._db.commit()
+        with self._write_guard():
+            cursor = self._queue_pending_message_uncommitted(
+                agent_name=agent_name, platform=platform, chat_id=chat_id,
+                sender_name=sender_name, content=content, reply_chat_id=reply_chat_id,
+                is_group=is_group, sender_id=sender_id, slack_envelope=slack_envelope,
+            )
+            self._db.commit()
         return cursor
 
     def _queue_pending_message_uncommitted(
@@ -7994,20 +7958,18 @@ except Exception as exc:
 
     def mark_pending_delivered(self, agent_name: str, chat_id: str) -> int:
         """Mark all pending messages from a chat as delivered. Returns count."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE pending_messages SET delivered=1 WHERE agent_name=? AND chat_id=? AND delivered=0",
             (agent_name, chat_id),
         )
-        self._db.commit()
         return cursor.rowcount
 
     def mark_pending_message_delivered(self, message_id: int) -> bool:
         """Mark one held message delivered immediately after its route succeeds."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE pending_messages SET delivered=1 WHERE id=? AND delivered=0",
             (message_id,),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     # ── Inbound-delivery idempotency (#667) ───────────────────────────
@@ -8102,16 +8064,15 @@ except Exception as exc:
     def delete_pending_messages(self, agent_name: str, chat_id: str = "") -> int:
         """Delete pending messages. If chat_id given, only for that chat."""
         if chat_id:
-            cursor = self._db.execute(
+            cursor = self._execute_write(
                 "DELETE FROM pending_messages WHERE agent_name=? AND chat_id=?",
                 (agent_name, chat_id),
             )
         else:
-            cursor = self._db.execute(
+            cursor = self._execute_write(
                 "DELETE FROM pending_messages WHERE agent_name=?",
                 (agent_name,),
             )
-        self._db.commit()
         return cursor.rowcount
 
     def list_approval_backlogs(
@@ -8274,11 +8235,12 @@ except Exception as exc:
         is_channel: bool = False, held_at: float | None = None,
     ) -> dict:
         """Create or aggregate one approval request on the legacy gate key."""
-        self._record_approval_hold_uncommitted(
-            agent_name, chat_id, target_name=target_name,
-            is_channel=is_channel, held_at=held_at,
-        )
-        self._db.commit()
+        with self._write_guard():
+            self._record_approval_hold_uncommitted(
+                agent_name, chat_id, target_name=target_name,
+                is_channel=is_channel, held_at=held_at,
+            )
+            self._db.commit()
         return self.get_approval_request(agent_name, chat_id)  # type: ignore[return-value]
 
     def _record_approval_hold_uncommitted(
@@ -8389,7 +8351,7 @@ except Exception as exc:
         aging_reprompt: bool = False,
     ) -> None:
         """Mark a notification cycle active, optionally resetting re-notify attempts."""
-        self._db.execute(
+        self._execute_write(
             """UPDATE approval_requests
                SET notification_state='retrying', last_error='', updated_at=?,
                    notification_attempts=CASE WHEN ? THEN 0 ELSE notification_attempts END,
@@ -8397,14 +8359,13 @@ except Exception as exc:
                WHERE id=? AND gate_state='pending'""",
             (time.time(), int(reset_attempts), int(aging_reprompt), request_id),
         )
-        self._db.commit()
 
     def record_approval_notification_failure(
         self, request_id: int, *, error: str, next_retry_at: float,
         failed: bool, fallback_path: list[dict],
     ) -> None:
         state = "failed" if failed else "retrying"
-        self._db.execute(
+        self._execute_write(
             """UPDATE approval_requests
                SET notification_state=?, notification_attempts=notification_attempts+1,
                    next_retry_at=?, last_error=?, fallback_path=?, updated_at=?
@@ -8414,7 +8375,6 @@ except Exception as exc:
                 json.dumps(fallback_path, separators=(",", ":")), time.time(), request_id,
             ),
         )
-        self._db.commit()
 
     def record_approval_notification_delivered(
         self,
@@ -8425,7 +8385,7 @@ except Exception as exc:
         high_signal: bool = False,
     ) -> None:
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             """UPDATE approval_requests
                SET notification_state='delivered', notification_attempts=0,
                    notified_held_count=held_count, last_notified_at=?, next_retry_at=0,
@@ -8438,18 +8398,16 @@ except Exception as exc:
                 int(high_signal), now, request_id,
             ),
         )
-        self._db.commit()
 
     def settle_approval_request(self, agent_name: str, chat_id: str, state: str) -> None:
         if state not in ("approved", "denied"):
             raise ValueError(f"invalid approval gate state: {state}")
-        self._db.execute(
+        self._execute_write(
             """UPDATE approval_requests
                SET gate_state=?, next_retry_at=0, updated_at=?
                WHERE agent_name=? AND chat_id=?""",
             (state, time.time(), agent_name, chat_id),
         )
-        self._db.commit()
 
     def list_due_approval_notifications(self, now: float | None = None) -> list[dict]:
         """Return retry-due rows plus delivered rows eligible for maintenance.
@@ -8516,7 +8474,7 @@ except Exception as exc:
     ) -> dict:
         """Track a group chat the bot has been added to."""
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             """INSERT INTO group_chats
                (agent_name, platform, chat_id, chat_title, chat_type, member_count, joined_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -8533,7 +8491,6 @@ except Exception as exc:
                             active=1""",
             (agent_name, platform, chat_id, chat_title, chat_type, member_count, now),
         )
-        self._db.commit()
         return self._get_group_chat(agent_name, chat_id)
 
     def _get_group_chat(self, agent_name: str, chat_id: str) -> dict | None:
@@ -8575,11 +8532,10 @@ except Exception as exc:
 
     def update_group_chat_alias(self, agent_name: str, chat_id: str, alias: str) -> bool:
         """Set an alias for a group chat."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE group_chats SET alias=? WHERE agent_name=? AND chat_id=?",
             (alias, agent_name, chat_id),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def get_group_chat_alias(self, agent_name: str, chat_id: str) -> str:
@@ -8592,11 +8548,10 @@ except Exception as exc:
 
     def deactivate_group_chat(self, agent_name: str, chat_id: str) -> bool:
         """Mark a group chat as inactive (bot left/removed)."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "UPDATE group_chats SET active=0 WHERE agent_name=? AND chat_id=?",
             (agent_name, chat_id),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     # ── Verified Contacts ────────────────────────────────────
@@ -8650,7 +8605,7 @@ except Exception as exc:
         if clean_role not in {"", "owner", "agent"}:
             raise ValueError("verified contact role must be owner, agent, or empty")
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             """INSERT INTO verified_contacts
                (agent_name, platform, principal, name, role, added_at)
                VALUES (?, ?, ?, ?, ?, ?)
@@ -8658,7 +8613,6 @@ except Exception as exc:
                  name=excluded.name, role=excluded.role, added_at=excluded.added_at""",
             (agent, clean_platform, clean_principal, clean_name, clean_role, now),
         )
-        self._db.commit()
         result = self.get_verified_contact(agent, clean_platform, clean_principal)
         if result is None:  # pragma: no cover - defensive after successful write
             raise RuntimeError("verified contact write did not persist")
@@ -8678,12 +8632,11 @@ except Exception as exc:
         self, agent_name: str, platform: str, principal: str
     ) -> bool:
         """Delete one explicit verified-contact trust decision."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             """DELETE FROM verified_contacts
                WHERE agent_name=? AND platform=? AND principal=?""",
             (agent_name, str(platform or "").strip().lower(), str(principal or "").strip()),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     # ── System Settings ──────────────────────────────────────
@@ -8700,19 +8653,17 @@ except Exception as exc:
         if key == "main_agent":
             self._write_main_agent(value)
             return
-        self._db.execute(
+        self._execute_write(
             "INSERT INTO system_settings (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=?",
             (key, value, value),
         )
-        self._db.commit()
 
     def delete_setting(self, key: str) -> bool:
         """Delete a system setting. Returns True if it existed."""
         if key == "main_agent":
             return self._write_main_agent(None)
-        cur = self._db.execute("DELETE FROM system_settings WHERE key=?", (key,))
-        self._db.commit()
+        cur = self._execute_write("DELETE FROM system_settings WHERE key=?", (key,))
         return cur.rowcount > 0
 
     def get_agent_setting(self, agent_name: str, key: str, default: str = "") -> str:
@@ -8995,12 +8946,11 @@ except Exception as exc:
         import uuid
         token_id = str(uuid.uuid4())[:8]
         now = time.time()
-        self._db.execute(
+        self._execute_write(
             "INSERT INTO bot_tokens (id, name, platform, token, created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (token_id, name, platform, token, now, now),
         )
-        self._db.commit()
         return {"id": token_id, "name": name, "platform": platform, "token_set": bool(token)}
 
     def get_bot_token(self, token_id: str) -> dict | None:
@@ -9329,14 +9279,10 @@ except Exception as exc:
 
     @contextmanager
     def _model_roster_transaction(self):
-        with self._rmw_lock:
+        with self._write_guard():
             self._db.execute("BEGIN IMMEDIATE")
-            try:
-                yield
-                self._db.commit()
-            except BaseException:
-                self._db.rollback()
-                raise
+            yield
+            self._db.commit()
 
     def _classify_model_roster(self) -> None:
         """Commit all initial field ownership and its marker together, exactly once."""
@@ -9689,12 +9635,11 @@ except Exception as exc:
 
     def set_channel_session(self, agent_name: str, chat_id: str, session_label: str) -> None:
         """Assign a channel to a session label."""
-        self._db.execute(
+        self._execute_write(
             "INSERT INTO channel_sessions (agent_name, chat_id, session_label) "
             "VALUES (?, ?, ?) ON CONFLICT(agent_name, chat_id) DO UPDATE SET session_label=?",
             (agent_name, chat_id, session_label, session_label),
         )
-        self._db.commit()
 
     def list_channel_sessions(self, agent_name: str) -> list[dict]:
         """List all channel→session mappings for an agent."""
@@ -9706,11 +9651,10 @@ except Exception as exc:
 
     def clear_channel_session(self, agent_name: str, chat_id: str) -> bool:
         """Remove a channel→session assignment (reverts to main)."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "DELETE FROM channel_sessions WHERE agent_name=? AND chat_id=?",
             (agent_name, chat_id),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     # ── Helpers ──────────────────────────────────────────────
@@ -9793,7 +9737,7 @@ except Exception as exc:
             not isinstance(g, str) or g not in ISOLATED_GRANTS for g in grants
         ):
             raise ValueError("unknown isolation grant")
-        with self._rmw_lock:
+        with self._write_guard():
             self._db.execute(
                 "UPDATE agents SET isolated_grants=? WHERE name=?",
                 (json.dumps(sorted(set(grants))), name),
@@ -9809,7 +9753,7 @@ except Exception as exc:
         """Record a cost entry for an agent (called after each turn)."""
         if cost_usd is None and not pricing_error.strip():
             raise ValueError("pricing_error is required when cost_usd is NULL")
-        self._db.execute(
+        self._execute_write(
             """INSERT INTO agent_costs
                (agent_name, cost_usd, input_tokens, output_tokens, turns,
                 timestamp, session_id, pricing_error)
@@ -9825,7 +9769,6 @@ except Exception as exc:
                 pricing_error,
             ),
         )
-        self._db.commit()
 
     def get_lifetime_costs(self) -> list[dict]:
         """Get lifetime cost totals per agent."""
@@ -9921,11 +9864,10 @@ except Exception as exc:
                 "agent_id": agent_id,
                 "pinky_type": pinky_type,
             })
-        self._db.execute(
+        self._execute_write(
             "UPDATE agents SET peer_fleet_acl = ? WHERE name = ?",
             (json.dumps(clean), agent_name),
         )
-        self._db.commit()
 
     def add_peer_fleet_acl(
         self,
@@ -10035,11 +9977,10 @@ except Exception as exc:
         all outbound.
         """
         clean = [p.strip() for p in (patterns or []) if isinstance(p, str) and p.strip()]
-        self._db.execute(
+        self._execute_write(
             "UPDATE agents SET mesh_outbound_allowlist = ? WHERE name = ?",
             (json.dumps(clean), agent_name),
         )
-        self._db.commit()
 
     def add_mesh_outbound_allowlist(self, agent_name: str, pattern: str) -> bool:
         """Append one pattern to an agent's mesh outbound allowlist.
