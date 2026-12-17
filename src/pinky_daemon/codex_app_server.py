@@ -161,10 +161,12 @@ class CodexAppServerClient:
                 send_completed = True
                 return await fut
         except CodexAppServerError:
-            # A notification handler can abort the transport after the reader
-            # resolved this RPC but before drain finished. Honor that reply.
-            if self._aborted_by_handler and not send_completed and fut.done() and not fut.cancelled():
-                return fut.result()
+            if self._aborted_by_handler:
+                # A success read before the abort stands even if drain was
+                # blocked. Otherwise report the abort, including on RPC error.
+                if fut.done() and not fut.cancelled() and fut.exception() is None:
+                    return fut.result()
+                self._raise_if_closed()
             raise
         except asyncio.TimeoutError as exc:
             if self._closed:
@@ -328,7 +330,7 @@ class CodexAppServerClient:
         self._pending.clear()
 
     def fail_transport(self, exc: CodexAppServerError) -> None:
-        """Abort from a notification handler, preserving replies already read."""
+        """Abort from a notification handler, preserving successes already read."""
         if not self._closed:
             self._aborted_by_handler = True
             self._latch_transport_closed(exc)
