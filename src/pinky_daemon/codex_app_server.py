@@ -265,6 +265,8 @@ class CodexAppServerClient:
                     self._log(f"codex-app-server: skipping non-JSON line: {stripped[:200]!r}")
                     continue
                 await self._dispatch(msg)
+                if self._aborted_by_handler:
+                    break
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — read loop must not die silently
