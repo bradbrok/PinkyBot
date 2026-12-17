@@ -606,7 +606,7 @@ class CodexSession(TransportReplacementMixin):
         self,
         receipt: asyncio.Future[bool] | None,
         scheduler_accept=None,
-    ) -> Callable[[], None] | None:
+    ) -> Callable[[], bool] | None:
         """Persist the exact-fire receipt before resolving the Future True."""
         record_end = None
         if scheduler_accept is not None:
@@ -1511,6 +1511,7 @@ class CodexSession(TransportReplacementMixin):
         loop = asyncio.get_running_loop()
         self._active_turn_result = result
         self._turn_done = loop.create_future()
+        self._scheduler_completed_turn_id = None
         self._appserver_last_usage = {}
         self._appserver_execution_observed = False
 
@@ -1604,7 +1605,7 @@ class CodexSession(TransportReplacementMixin):
             effort = self._appserver_effort()
             if effort:
                 turn_params["effort"] = effort
-            await request("turn/start", turn_params)
+            started = await request("turn/start", turn_params)
             # Successful turn/start response is the app-server's exact prompt
             # acceptance edge. Thread start/resume alone is not sufficient.
             record_end = self._accept_scheduler_delivery(
@@ -1615,7 +1616,10 @@ class CodexSession(TransportReplacementMixin):
             # _on_appserver_notification resolves _turn_done on turn/completed.
             await asyncio.wait_for(self._turn_done, timeout=(max(0, operation.deadline - time.monotonic()) if resume_recovery.enabled() else 600))
             if record_end and not result.failed:
-                record_end()
+                start_id = ((started or {}).get("turn") or {}).get("id")
+                end_id = self._scheduler_completed_turn_id
+                if not start_id or not end_id or start_id == end_id:
+                    record_end()
 
         except asyncio.TimeoutError:
             result.failed = True
@@ -1739,6 +1743,8 @@ class CodexSession(TransportReplacementMixin):
 
         event = self._appserver_to_event(method, params)
         if event is not None and self._active_turn_result is not None:
+            if method == "turn/completed" and self._turn_done and not self._turn_done.done():
+                self._scheduler_completed_turn_id = (params.get("turn") or {}).get("id")
             await self._handle_event(event, self._active_turn_result)
 
     async def _on_appserver_request(self, method: str, params: dict) -> dict:

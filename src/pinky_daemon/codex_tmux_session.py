@@ -706,6 +706,15 @@ class CodexTmuxSession(TmuxSession):
         """Map Codex rollout acceptance onto the shared exact-receipt path."""
         payload = entry.get("payload")
         payload = payload if isinstance(payload, dict) else {}
+        if entry.get("type") == "event_msg":
+            turn_id = payload.get("turn_id")
+            if payload.get("type") == "task_started":
+                if turn_id and self._scheduler_turn_id and turn_id != self._scheduler_turn_id:
+                    self._scheduler_turn_ends.clear()
+                self._scheduler_turn_id = turn_id
+                self._scheduler_stop_id = None
+            elif payload.get("type") in ("task_complete", "turn_aborted"):
+                self._scheduler_stop_id = turn_id
         current_user_row = (
             entry.get("type") == "response_item"
             and payload.get("type") == "message"

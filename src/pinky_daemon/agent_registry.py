@@ -6637,12 +6637,16 @@ except Exception as exc:
     ) -> None:
         """Close only this tracked receipt, without changing any delivery state."""
         with self._rmw_lock:
-            self._db.execute(
-                """UPDATE pending_schedule_wakes SET turn_ended_at=?
-                   WHERE schedule_id=? AND fired_at=? AND accepted_at>0 AND turn_ended_at=0""",
-                (ended_at, schedule_id, fired_at),
-            )
-            self._db.commit()
+            try:
+                self._db.execute(
+                    """UPDATE pending_schedule_wakes SET turn_ended_at=?
+                       WHERE schedule_id=? AND fired_at=? AND accepted_at>0 AND turn_ended_at=0""",
+                    (ended_at, schedule_id, fired_at),
+                )
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
 
     def discard_pending_schedule_wake(
         self,

@@ -375,18 +375,20 @@ class ScheduleWakeReceipt:
             track_turn=track_turn,
         )
 
-    def record_turn_end(self) -> None:
+    def record_turn_end(self) -> bool:
         """The transport observed the end of the turn that accepted this fire."""
         try:
             self._registry.mark_schedule_wake_turn_ended(
                 self.schedule_id, self.fired_at, ended_at=time.time(),
             )
+            return True
         except Exception as exc:
             # Leave the warning visible without failing the turn or changing delivery.
             _log(
                 f"scheduler: turn end write failed for schedule #{self.schedule_id} "
                 f"fired_at={self.fired_at}: {type(exc).__name__}"
             )
+            return False
 
 
 class AgentScheduler:

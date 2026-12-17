@@ -14,6 +14,17 @@ from pinky_daemon.tmux_session import _QueuedTurn
 from pinky_daemon.tmux_transcript import TmuxTranscriptTailer
 from pinky_daemon.turn_response import TurnResponse
 from pinky_daemon.wake_prompt import WakeReason
+from tests.test_codex_scheduler_idle_receipt import (
+    _append,
+    _complete,
+    _paste,
+    _read,
+    _schedule_fire,
+    _start,
+)
+from tests.test_codex_scheduler_idle_receipt import (
+    harness as harness,
+)
 from tests.test_scheduler_busy_bound import (
     NOW,
     accept_fire,
@@ -332,3 +343,109 @@ async def test_codex_tmux_only_success_closes_wake(wake_context_app, tmp_path, c
         assert_owed_context(wake_context_app, [row], expected, commit=True)
     finally:
         await ss.disconnect()
+
+
+async def test_blocked_commit_rolls_back_and_keeps_warning(pane, wake_context_app):
+    registry = wake_context_app.state.agents
+    row = fire(registry, at=NOW - 700)
+    await deliver(pane, registry, row)
+    db = registry._db
+    db.execute("PRAGMA busy_timeout=50")
+    reader = sqlite3.connect(registry._db_path, timeout=0.05)
+    query = "SELECT turn_ended_at FROM pending_schedule_wakes WHERE id=?"
+    try:
+        reader.execute("BEGIN")
+        assert reader.execute(query, (row.id,)).fetchone() == (0,)
+        await pane[0]._handle_turn_complete(TurnResponse(stop_reason="end_turn"))
+        reader.rollback()
+        assert not db.in_transaction
+        assert reader.execute(query, (row.id,)).fetchone() == (0,)
+        reader.execute("BEGIN IMMEDIATE")
+        reader.rollback()
+        assert_owed_context(wake_context_app, [row], [interrupted_line(row)], commit=False)
+    finally:
+        reader.close()
+        db.rollback()
+
+
+async def test_blocked_writer_waits_once_for_three_folds(pane, wake_context_app, monkeypatch):
+    ss, _, path = pane
+    registry = wake_context_app.state.agents
+    rows = [fire(registry, name=f"fold-{i}", at=NOW - 700 + i) for i in range(3)]
+    await deliver(pane, registry, rows[0])
+    for row in rows[1:]:
+        owner = ScheduleWakeReceipt(registry, row.schedule_id, row.fired_at)
+        receipt = await ss.send_scheduler_prompt(
+            row.prompt, on_accept=owner.accept, busy_deliver_at=NOW - 1,
+        )
+        await asyncio.wait_for(asyncio.gather(*ss._scheduler_delivery_tasks), timeout=3)
+        _emit_fold_chain(ss, path, row.prompt, attachment_first=False)
+        assert receipt.result() is True
+
+    # Count attempts under real contention rather than timing the event loop.
+    registry._db.execute("PRAGMA busy_timeout=50")
+    write = MagicMock(wraps=registry.mark_schedule_wake_turn_ended)
+    monkeypatch.setattr(registry, "mark_schedule_wake_turn_ended", write)
+    writer = sqlite3.connect(registry._db_path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        await ss._handle_turn_complete(TurnResponse(stop_reason="end_turn"))
+    finally:
+        writer.close()
+    assert write.call_count == 1
+    assert not registry._db.in_transaction
+    await ss._handle_turn_complete(TurnResponse(stop_reason="end_turn"))
+    assert_owed_context(wake_context_app, rows, list(map(interrupted_line, rows)), commit=False)
+
+
+@pytest.mark.parametrize("stale,actual", [
+    ("task_complete", "turn_aborted"),
+    ("task_complete", "task_complete"),
+    ("turn_aborted", "task_complete"),
+])
+async def test_stale_codex_tmux_stop_keeps_current_receipt(harness, stale, actual):
+    await _start(harness, "old")
+    await _complete(harness, "old")
+    _, row, owner = _schedule_fire(harness)
+    _, receipt = await _paste(harness, prompt=row.prompt, on_accept=owner.accept)
+    await _start(harness, "current")
+    _append(harness, {"type": "user_message", "message": row.prompt})
+    await _read(harness)
+    assert receipt.result() is True
+    for kind, turn_id in [(stale, "old"), (actual, "current")]:
+        if kind == "task_complete":
+            await _complete(harness, turn_id)
+        else:
+            _append(harness, {"type": kind, "turn_id": turn_id})
+            await _read(harness)
+        stored = harness.registry.get_schedule_wake_by_fire(row.schedule_id, row.fired_at)
+        assert (stored.turn_ended_at > 0) == (turn_id == "current" and kind == "task_complete")
+
+
+@pytest.mark.parametrize("before_reply", [False, True])
+async def test_stale_app_server_completion_cannot_finish_current_wake(
+    wake_context_app, clock, tmp_path, before_reply,
+):
+    from tests.test_codex_session import _FakeAppClient, _patch_ensure, _plain_session
+
+    registry = wake_context_app.state.agents
+    ss = _plain_session(working_dir=str(tmp_path))
+    ss._use_app_server = True
+    for completed_id in ("t0", "t1"):
+        row = fire(registry, name=f"step-{completed_id}")
+        owner = ScheduleWakeReceipt(registry, row.schedule_id, row.fired_at)
+        notification = ("turn/completed", {
+            "threadId": "thr-1", "turn": {"id": completed_id, "status": "completed"},
+        })
+        # The fixture returns t1 for turn/start.
+        _patch_ensure(ss, _FakeAppClient(ss, [notification] if before_reply else []))
+        receipt = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(ss._exec_codex(
+            row.prompt, scheduler_delivery=receipt, scheduler_accept=owner.accept,
+        ))
+        assert await asyncio.wait_for(receipt, 3)
+        if not before_reply:
+            await ss._on_appserver_notification(*notification)
+        await asyncio.wait_for(task, 3)
+        stored = registry.get_schedule_wake_by_fire(row.schedule_id, row.fired_at)
+        assert (stored.turn_ended_at > 0) == (completed_id == "t1")

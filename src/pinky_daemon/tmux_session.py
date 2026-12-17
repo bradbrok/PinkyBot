@@ -2559,7 +2559,9 @@ class TmuxSession(TransportReplacementMixin):
         self._scheduler_pending_turns: list[_QueuedTurn] = []
         # Transcript order owns these receipts. A fold can join the running
         # turn even when its own routing entry is further back in the FIFO.
-        self._scheduler_turn_ends: list[Callable[[], None]] = []
+        self._scheduler_turn_ends: list[Callable[[], bool]] = []
+        self._scheduler_turn_id: str | None = None
+        self._scheduler_stop_id: str | None = None
         self._unreceipted_scheduler_pastes: list[_UnreceiptedSchedulerPaste] = []
         self._pane_queue_operations: deque[_QueuedPromptEvidence] = deque()
         self._pane_dequeued_turns: deque[_DequeuedPromptEvidence] = deque()
@@ -6965,6 +6967,15 @@ class TmuxSession(TransportReplacementMixin):
         # wait_for_completion=True. (Dymok #618 review.)
         await self._enqueue_internal_prompt(prompt, reason="context_autorestart_nudge")
 
+    def _take_scheduler_turn_ends(self) -> list[Callable[[], bool]]:
+        """Keep receipts on their own turn if a late Codex terminal marker arrives."""
+        stop_id, self._scheduler_stop_id = self._scheduler_stop_id, None
+        if stop_id and self._scheduler_turn_id and stop_id != self._scheduler_turn_id:
+            return []
+        self._scheduler_turn_id = None
+        ends, self._scheduler_turn_ends = self._scheduler_turn_ends, []
+        return ends
+
     async def _handle_turn_complete(self, response: TurnResponse) -> None:
         """Tailer callback — fired once per ``stop_hook_summary`` entry.
 
@@ -7004,12 +7015,14 @@ class TmuxSession(TransportReplacementMixin):
         # Commit before callbacks can trigger a restart, including when an
         # earlier Stop already popped the routing entry before dequeue.
         # Detach even on failure so an unrelated successful turn cannot close it.
-        turn_ends, self._scheduler_turn_ends = self._scheduler_turn_ends, []
+        turn_ends = self._take_scheduler_turn_ends()
         if turn_ends and not response.prevented_continuation and response.stop_reason in (
             "", "end_turn", "stop_sequence", "stop_hook_summary", "task_complete",
         ):
             for record_end in turn_ends:
-                record_end()
+                if not record_end():
+                    # Don't wait out another busy timeout for each folded wake.
+                    break
         # #731: a Stop hook means the model yielded — no foreground tool is
         # executing, so any remaining in-flight tool entries are leaked (a lost
         # PostToolUse finish-POST). Clear them here so the next turn's wedge
@@ -7730,6 +7743,7 @@ class TmuxSession(TransportReplacementMixin):
             # but reusing the instance preserves stats across reconnects.
         # A replacement pane's first Stop cannot finish the interrupted turn.
         self._scheduler_turn_ends.clear()
+        self._scheduler_turn_id = self._scheduler_stop_id = None
 
     def _project_dir(self) -> Path:
         """Return Claude Code's ``~/.claude/projects/<encoded-cwd>`` path

@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable
 
 
-def accept_in_turn(on_accept) -> tuple[bool, Callable[[], None] | None]:
+def accept_in_turn(on_accept) -> tuple[bool, Callable[[], bool] | None]:
     """Return the exact fire's completion callback only for a tracked acceptance."""
     owner = getattr(on_accept, "__self__", None)
     record_end = getattr(owner, "record_turn_end", None)
