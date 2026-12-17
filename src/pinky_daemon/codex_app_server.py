@@ -100,6 +100,7 @@ class CodexAppServerClient:
         self._log = log
         self._next_id = 0
         self._pending: dict[int, asyncio.Future] = {}
+        self._on_success: dict[int, Callable[[], None]] = {}
         self._read_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._closed = False
@@ -143,14 +144,21 @@ class CodexAppServerClient:
         params: dict | None = None,
         *,
         timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        on_success: Callable[[], None] | None = None,
     ) -> object:
         """Send a request and await its result. Raises CodexAppServerError on
-        an error frame, transport close, or timeout."""
+        an error frame, transport close, or timeout.
+
+        The reader calls on_success synchronously on the first successful
+        reply, even while the sender is still waiting for writer.drain().
+        """
         self._raise_if_closed()
         self._next_id += 1
         rid = self._next_id
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
+        if on_success is not None:
+            self._on_success[rid] = on_success
         send_completed = False
         try:
             # The public timeout is an end-to-end request deadline. In
@@ -185,6 +193,7 @@ class CodexAppServerClient:
             raise CodexAppServerError(f"request {method!r} timed out after {timeout}s") from exc
         finally:
             self._pending.pop(rid, None)
+            self._on_success.pop(rid, None)
             # EOF can fail the response Future while request() is still inside
             # _send. Consume that exception even though it was never awaited,
             # avoiding a false "Future exception was never retrieved" report.
@@ -286,10 +295,16 @@ class CodexAppServerClient:
         elif mid is not None:
             fut = self._pending.get(mid)
             if fut is not None and not fut.done():
+                on_success = self._on_success.pop(mid, None)
                 if "error" in msg:
                     fut.set_exception(CodexAppServerError.from_frame(msg["error"]))
                 else:
                     fut.set_result(msg.get("result"))
+                    if on_success is not None and "result" in msg:
+                        try:
+                            on_success()
+                        except Exception as exc:  # noqa: BLE001 — the peer already accepted
+                            self._log(f"codex-app-server: success callback failed: {exc}")
         else:
             self._log(f"codex-app-server: unrecognized message: {msg}")
 
@@ -330,6 +345,7 @@ class CodexAppServerClient:
             if not fut.done():
                 fut.set_exception(exc)
         self._pending.clear()
+        self._on_success.clear()
 
     def fail_transport(self, exc: CodexAppServerError) -> None:
         """Abort from a notification handler, preserving successes already read."""

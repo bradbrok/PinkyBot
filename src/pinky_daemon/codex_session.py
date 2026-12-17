@@ -1539,11 +1539,11 @@ class CodexSession(TransportReplacementMixin):
         recovery_evidence = None
         recovered = False
 
-        async def request(method, params):
+        async def request(method, params, **kwargs):
             if not resume_recovery.enabled():
-                return await client.request(method, params)
+                return await client.request(method, params, **kwargs)
             async with asyncio.timeout_at(operation.deadline):
-                return await client.request(method, params)
+                return await client.request(method, params, **kwargs)
 
         try:
             if self.codex_session_id:
@@ -1625,15 +1625,19 @@ class CodexSession(TransportReplacementMixin):
             effort = self._appserver_effort()
             if effort:
                 turn_params["effort"] = effort
-            # Stay in the submitting task from the gate to the write and
-            # from the reply to the durable receipt.
-            started = await request("turn/start", turn_params)
+            record_end = None
+
+            def accept_turn() -> None:
+                # The sender may be cancelled during drain after the reader
+                # has seen the reply. Persist before the reader yields.
+                nonlocal record_end
+                record_end = self._accept_scheduler_delivery(scheduler_delivery, scheduler_accept)
+
+            if scheduler_delivery is not None or scheduler_accept is not None:
+                started = await request("turn/start", turn_params, on_success=accept_turn)
+            else:
+                started = await request("turn/start", turn_params)
             self._appserver_turn_id = ((started or {}).get("turn") or {}).get("id")
-            # Successful turn/start response is the app-server's exact prompt
-            # acceptance edge. Thread start/resume alone is not sufficient.
-            record_end = self._accept_scheduler_delivery(
-                scheduler_delivery, scheduler_accept
-            )
 
             timeout = max(0, operation.deadline - time.monotonic()) if resume_recovery.enabled() else 600
             async with asyncio.timeout(timeout):
