@@ -167,13 +167,14 @@ def exclusive_until_signal(path):
             lock.rollback()
 
         guard = threading.Thread(target=unlock)
-        guard.start()
         try:
+            guard.start()
             yield signal.set, guard.join
             assert signal.is_set(), "expected signal never arrived"
         finally:
             signal.set()
-            guard.join()
+            if guard.ident is not None:
+                guard.join()
             assert not expired.is_set(), "watchdog released the lock before the expected signal"
 
 
