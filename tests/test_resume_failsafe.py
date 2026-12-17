@@ -624,3 +624,34 @@ async def test_sdk_cleanup_uses_operation_deadline_and_claims_budget_first(tmp_p
     assert operation.cleanup_failed
     assert factory.call_count == 1
     assert ss._client is client
+
+
+@pytest.mark.parametrize("method", ["error", "thread/tokenUsage/updated"])
+async def test_resume_metadata_does_not_block_fresh_thread(tmp_path, method):
+    session = codex_session(tmp_path)
+    session.codex_session_id = session.resume_handle = MISSING_THREAD
+    session._ensure_app_server = AsyncMock(return_value=True)
+    calls = []
+
+    async def request(rpc, params):
+        calls.append(rpc)
+        if rpc == "thread/resume":
+            metadata = (
+                {"error": {"message": "old failure"}}
+                if method == "error" else {"tokenUsage": {"last": {"inputTokens": 99}}}
+            )
+            await session._on_appserver_notification(method, {"threadId": MISSING_THREAD, **metadata})
+            raise missing_rollout_error()
+        if rpc == "thread/start":
+            return {"thread": {"id": FRESH_THREAD}}
+        await session._on_appserver_notification("turn/completed", {
+            "threadId": FRESH_THREAD, "turn": {"id": "fresh", "status": "completed"},
+        })
+        return {"turn": {"id": "fresh"}}
+
+    session._app_client = SimpleNamespace(request=request, close=AsyncMock())
+    result = await asyncio.wait_for(session._exec_codex_app_server("request"), 3)
+    assert calls == ["thread/resume", "thread/start", "turn/start"]
+    assert not result.failed and not result.errors
+    assert result.input_tokens == 0
+    assert session.codex_session_id == FRESH_THREAD

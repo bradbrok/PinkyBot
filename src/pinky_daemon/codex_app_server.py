@@ -103,6 +103,7 @@ class CodexAppServerClient:
         self._read_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._closed = False
+        self._aborted_by_handler = False
         self._close_reason: str | None = None
         self._closed_event = asyncio.Event()
 
@@ -159,6 +160,14 @@ class CodexAppServerClient:
                 await self._send({"id": rid, "method": method, "params": params or {}})
                 send_completed = True
                 return await fut
+        except CodexAppServerError:
+            if self._aborted_by_handler:
+                # A success read before the abort stands even if drain was
+                # blocked. Otherwise report the abort, including on RPC error.
+                if fut.done() and not fut.cancelled() and fut.exception() is None:
+                    return fut.result()
+                self._raise_if_closed()
+            raise
         except asyncio.TimeoutError as exc:
             if self._closed:
                 raise CodexAppServerError(
@@ -256,6 +265,8 @@ class CodexAppServerClient:
                     self._log(f"codex-app-server: skipping non-JSON line: {stripped[:200]!r}")
                     continue
                 await self._dispatch(msg)
+                if self._aborted_by_handler:
+                    break
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — read loop must not die silently
@@ -319,6 +330,12 @@ class CodexAppServerClient:
             if not fut.done():
                 fut.set_exception(exc)
         self._pending.clear()
+
+    def fail_transport(self, exc: CodexAppServerError) -> None:
+        """Abort from a notification handler, preserving successes already read."""
+        if not self._closed:
+            self._aborted_by_handler = True
+            self._latch_transport_closed(exc)
 
     def _latch_transport_closed(self, exc: CodexAppServerError) -> None:
         """Publish one terminal transport edge to requests and the session."""

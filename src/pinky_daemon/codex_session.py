@@ -23,6 +23,7 @@ import math
 import os
 import shlex
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -67,6 +68,10 @@ from pinky_daemon.turn_response import TurnResponse
 from pinky_daemon.wake_prompt import WakeReason
 
 APP_SERVER_INIT_TIMEOUT = 20.0
+# After an event-loop stall the reader can consume the start reply and several
+# seconds of deltas before the waiting task runs. Allow 4096 frames to cover
+# bursts well beyond 100 deltas/s for 5s without ever blocking the reader.
+APP_SERVER_EARLY_EVENT_LIMIT = 4096
 APP_SERVER_TERMINAL_STREAM_TIMEOUT = 5.0
 # Permit one cancellation-resistant survivor while the newest generation runs.
 # Further deliveries are dropped loudly until a retained callback truly exits;
@@ -299,6 +304,11 @@ class CodexSession(TransportReplacementMixin):
         # so a single in-flight result + completion future is sufficient.
         self._active_turn_result: CodexTurnResult | None = None
         self._turn_done: asyncio.Future | None = None
+        self._appserver_turn_id: str | None = None
+        self._early_turn_events: deque[tuple[str, dict, str | None]] | None = None
+        self._early_transport_close: CodexAppServerError | None = None
+        self._finished_turn_ids: deque[str] = deque(maxlen=32)
+        self._logged_stale_turn_ids: deque[str] = deque(maxlen=32)
         self._appserver_terminal_stream_tasks: set[asyncio.Task[None]] = set()
         self._appserver_terminal_stream_tail: asyncio.Task[None] | None = None
         self._appserver_terminal_stream_pending: tuple[int, dict] | None = None
@@ -1291,13 +1301,16 @@ class CodexSession(TransportReplacementMixin):
 
         generation = object()
         self._appserver_generation = generation
+        # A replacement server can reuse IDs from the previous process.
+        self._finished_turn_ids.clear()
+        self._logged_stale_turn_ids.clear()
 
         async def notification(method, params):
-            if not resume_recovery.enabled() or self._appserver_generation is generation:
+            if self._appserver_generation is generation:
                 await self._on_appserver_notification(method, params)
 
         def closed(error):
-            if not resume_recovery.enabled() or self._appserver_generation is generation:
+            if self._appserver_generation is generation:
                 self._on_appserver_transport_closed(error)
 
         async def _spawn_and_initialize() -> None:
@@ -1511,7 +1524,7 @@ class CodexSession(TransportReplacementMixin):
         loop = asyncio.get_running_loop()
         self._active_turn_result = result
         self._turn_done = loop.create_future()
-        self._scheduler_completed_turn_id = None
+        self._early_turn_events = deque()
         self._appserver_last_usage = {}
         self._appserver_execution_observed = False
 
@@ -1554,6 +1567,9 @@ class CodexSession(TransportReplacementMixin):
                             or result.tool_uses or result.text_parts or not operation.claim(evidence)):
                         raise
                     recovery_evidence = evidence
+                    # Usage and errors from the rejected thread belong to it,
+                    # even when they carry no turn ID.
+                    self._early_turn_events.clear()
                     self._resume_rejected_thread_id = requested_id
                     await self._emit_stream_event(operation.event(
                         "resume_fallback_attempted", evidence, self.agent_name, self._config.label,
@@ -1595,6 +1611,10 @@ class CodexSession(TransportReplacementMixin):
                 result.thread_id = thread_id
                 self._pending_resume_handle_update = thread_id
 
+            # The reader may have seen a thread reply and then overflowed
+            # before this coroutine resumed. Preserve the deferred prompt.
+            if self._turn_done.done():
+                self._turn_done.result()
             if not api_allows_submission(self._config, "codex-app-server"):
                 raise RuntimeError("API listener stopped; app-server prompt refused")
             prompt = render_prompt(prompt)
@@ -1605,21 +1625,28 @@ class CodexSession(TransportReplacementMixin):
             effort = self._appserver_effort()
             if effort:
                 turn_params["effort"] = effort
+            # Stay in the submitting task from the gate to the write and
+            # from the reply to the durable receipt.
             started = await request("turn/start", turn_params)
+            self._appserver_turn_id = ((started or {}).get("turn") or {}).get("id")
             # Successful turn/start response is the app-server's exact prompt
             # acceptance edge. Thread start/resume alone is not sufficient.
             record_end = self._accept_scheduler_delivery(
                 scheduler_delivery, scheduler_accept
             )
 
-            # turn/start returns immediately; notifications drive the turn.
-            # _on_appserver_notification resolves _turn_done on turn/completed.
-            await asyncio.wait_for(self._turn_done, timeout=(max(0, operation.deadline - time.monotonic()) if resume_recovery.enabled() else 600))
+            timeout = max(0, operation.deadline - time.monotonic()) if resume_recovery.enabled() else 600
+            async with asyncio.timeout(timeout):
+                # Leave the queue attached while emitting UI events, so an
+                # incoming delta cannot overtake an earlier blocked callback.
+                while self._early_turn_events and not self._turn_done.done():
+                    method, params, turn_id = self._early_turn_events.popleft()
+                    if not self._stale_appserver_turn(turn_id):
+                        await self._apply_appserver_notification(method, params, turn_id)
+                self._finish_early_events()
+                await self._turn_done
             if record_end and not result.failed:
-                start_id = ((started or {}).get("turn") or {}).get("id")
-                end_id = self._scheduler_completed_turn_id
-                if not start_id or not end_id or start_id == end_id:
-                    record_end()
+                record_end()
 
         except asyncio.TimeoutError:
             result.failed = True
@@ -1686,22 +1713,30 @@ class CodexSession(TransportReplacementMixin):
                 )
             self._resolve_scheduler_delivery(scheduler_delivery, False)
             self._active_turn_result = None
-            if (
-                self._turn_done is not None
-                and self._turn_done.done()
-                and not self._turn_done.cancelled()
-            ):
-                # If closure raced a still-pending thread/start or turn/start,
-                # that RPC exception wins the catch path. Retrieve the closure
-                # future's exception too so the independently signalled edge
-                # cannot become an unobserved-future warning.
+            self._finish_early_events()
+            self._appserver_turn_id = None
+            if not self._turn_done.done():
+                self._turn_done.cancel()
+            elif not self._turn_done.cancelled():
+                # Transport failure can also have reached us via the RPC.
                 self._turn_done.exception()
             self._turn_done = None
 
         return result
 
+    def _finish_early_events(self) -> None:
+        self._early_turn_events = None
+        error, self._early_transport_close = self._early_transport_close, None
+        if error is not None:
+            self._on_appserver_transport_closed(error)
+
     def _on_appserver_transport_closed(self, error: CodexAppServerError) -> None:
         """Wake an accepted turn immediately when the transport disappears."""
+        # The reader can see the start reply, final item, completion and EOF
+        # before the awaiting task resumes. Preserve that wire order.
+        if self._early_turn_events:
+            self._early_transport_close = error
+            return
         active_turn = self._turn_done is not None and not self._turn_done.done()
         _log(
             f"app_server_transport_closed agent={self.agent_name} "
@@ -1713,6 +1748,17 @@ class CodexSession(TransportReplacementMixin):
                 CodexAppServerError(f"app-server transport closed: {error}")
             )
 
+    def _stale_appserver_turn(self, turn_id: str | None) -> bool:
+        if not turn_id:
+            return False
+        active = self._appserver_turn_id
+        if turn_id not in self._finished_turn_ids and (not active or turn_id == active):
+            return False
+        if turn_id not in self._logged_stale_turn_ids:
+            self._logged_stale_turn_ids.append(turn_id)
+            _log(f"app_server_stale_turn agent={self.agent_name} turn_id={turn_id[:80]!r}")
+        return True
+
     async def _on_appserver_notification(self, method: str, params: dict) -> None:
         """Translate an app-server notification onto the legacy event path."""
         thread_id = params.get("threadId") or (params.get("thread") or {}).get("id")
@@ -1721,8 +1767,34 @@ class CodexSession(TransportReplacementMixin):
             self.codex_session_id and thread_id != self.codex_session_id
         ):
             return
-        if method.startswith(("turn/", "item/")):
-            self._appserver_execution_observed = True
+        turn_id = None
+        if method.startswith(("turn/", "item/")) or method in ("error", "thread/tokenUsage/updated"):
+            turn_id = (params.get("turn") or {}).get("id") or params.get("turnId")
+            if self._stale_appserver_turn(turn_id):
+                return
+            if self._turn_done is None or self._turn_done.done():
+                return
+            if method.startswith(("turn/", "item/")):
+                self._appserver_execution_observed = True
+            if self._early_turn_events is not None:
+                if len(self._early_turn_events) >= APP_SERVER_EARLY_EVENT_LIMIT:
+                    error = CodexAppServerError("app-server turn notification buffer overflow")
+                    self._turn_done.set_exception(error)
+                    # The outstanding request could be either thread RPC
+                    # or turn/start. Wake it even when no reply is coming.
+                    if self._app_client is not None:
+                        self._app_client.fail_transport(error)
+                else:
+                    self._early_turn_events.append((method, params, turn_id))
+                return
+        await self._apply_appserver_notification(method, params, turn_id)
+
+    async def _apply_appserver_notification(
+        self, method: str, params: dict, turn_id: str | None,
+    ) -> None:
+        if method == "error" and params.get("willRetry") is True:
+            _log(f"app_server_retrying agent={self.agent_name}")
+            return
         # Incremental streaming text — UI only; full text arrives via the
         # final item/completed agentMessage (matches the legacy non-delta path).
         if method == "item/agentMessage/delta":
@@ -1743,8 +1815,10 @@ class CodexSession(TransportReplacementMixin):
 
         event = self._appserver_to_event(method, params)
         if event is not None and self._active_turn_result is not None:
-            if method == "turn/completed" and self._turn_done and not self._turn_done.done():
-                self._scheduler_completed_turn_id = (params.get("turn") or {}).get("id")
+            if method in ("turn/completed", "error"):
+                finished = self._appserver_turn_id or turn_id
+                if finished:
+                    self._finished_turn_ids.append(finished)
             await self._handle_event(event, self._active_turn_result)
 
     async def _on_appserver_request(self, method: str, params: dict) -> dict:
