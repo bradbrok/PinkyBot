@@ -103,6 +103,7 @@ class CodexAppServerClient:
         self._read_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._closed = False
+        self._aborted_by_handler = False
         self._close_reason: str | None = None
         self._closed_event = asyncio.Event()
 
@@ -159,6 +160,12 @@ class CodexAppServerClient:
                 await self._send({"id": rid, "method": method, "params": params or {}})
                 send_completed = True
                 return await fut
+        except CodexAppServerError:
+            # A notification handler can abort the transport after the reader
+            # resolved this RPC but before drain finished. Honor that reply.
+            if self._aborted_by_handler and not send_completed and fut.done() and not fut.cancelled():
+                return fut.result()
+            raise
         except asyncio.TimeoutError as exc:
             if self._closed:
                 raise CodexAppServerError(
@@ -168,7 +175,7 @@ class CodexAppServerClient:
                 # A timed-out drain leaves delivery ambiguous at the byte
                 # boundary. Retire the transport so buffered frame remnants
                 # cannot wedge or corrupt a later request on this connection.
-                self.fail_transport(CodexAppServerError("connection closed"))
+                self._latch_transport_closed(CodexAppServerError("connection closed"))
                 try:
                     self._writer.close()
                 except Exception:  # noqa: BLE001 — latch is already terminal
@@ -230,7 +237,7 @@ class CodexAppServerClient:
             raise
         except Exception as exc:  # noqa: BLE001 — normalize write-side death
             close_error = CodexAppServerError("connection closed")
-            self.fail_transport(close_error)
+            self._latch_transport_closed(close_error)
             raise close_error from exc
         finally:
             cleanup = []
@@ -262,7 +269,7 @@ class CodexAppServerClient:
             self._log(f"codex-app-server: read loop error: {exc}")
         finally:
             close_error = CodexAppServerError("connection closed")
-            self.fail_transport(close_error)
+            self._latch_transport_closed(close_error)
 
     async def _dispatch(self, msg: dict) -> None:
         mid = msg.get("id")
@@ -321,7 +328,13 @@ class CodexAppServerClient:
         self._pending.clear()
 
     def fail_transport(self, exc: CodexAppServerError) -> None:
-        """Fail outstanding RPCs, refuse new writes and notify the session once."""
+        """Abort from a notification handler, preserving replies already read."""
+        if not self._closed:
+            self._aborted_by_handler = True
+            self._latch_transport_closed(exc)
+
+    def _latch_transport_closed(self, exc: CodexAppServerError) -> None:
+        """Publish one terminal transport edge to requests and the session."""
         unexpected_close = not self._closed
         if unexpected_close:
             self._closed = True
