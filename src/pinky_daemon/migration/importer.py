@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -607,23 +606,15 @@ def apply_migration(
     items_created["tokens"] = tokens_written
 
     # ── Write approved users ──────────────────────────────────────────────────
-    users_written = 0
-    for conn in preview.connections.items:
-        if conn.status == STATUS_ERROR or not conn.allow_from:
-            continue
-        for chat_id in conn.allow_from:
-            try:
-                agent_registry._db.execute(
-                    """INSERT OR IGNORE INTO approved_users
-                       (agent_name, chat_id, display_name, status, approved_by, created_at, updated_at)
-                       VALUES (?, ?, '', 'approved', 'openclaw-migration', ?, ?)""",
-                    (agent_name, str(chat_id), time.time(), time.time()),
-                )
-                users_written += 1
-            except Exception as e:
-                _log(f"migration: failed to write approved user {chat_id}: {e}")
-    if users_written:
-        agent_registry._db.commit()
+    chat_ids = [
+        chat_id
+        for conn in preview.connections.items
+        if conn.status != STATUS_ERROR and conn.allow_from
+        for chat_id in conn.allow_from
+    ]
+    users_written, skipped_users = agent_registry.import_approved_users(agent_name, chat_ids)
+    for chat_id, error in skipped_users:
+        _log(f"migration: failed to write approved user {chat_id}: {error}")
     items_created["approved_users"] = users_written
 
     # ── Write schedules ───────────────────────────────────────────────────────
