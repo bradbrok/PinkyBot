@@ -300,7 +300,7 @@ class CodexAppServerClient:
                     fut.set_exception(CodexAppServerError.from_frame(msg["error"]))
                 else:
                     fut.set_result(msg.get("result"))
-                    if on_success is not None and "result" in msg:
+                    if on_success is not None:
                         try:
                             on_success()
                         except Exception as exc:  # noqa: BLE001 — the peer already accepted
