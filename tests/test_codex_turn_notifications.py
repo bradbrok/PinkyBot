@@ -225,3 +225,37 @@ async def test_new_events_cannot_overtake_buffered_deltas_during_drain(app):
         task = await asyncio.wait_for(pending, 3)
     assert not (await asyncio.wait_for(task, 3)).failed
     assert output == ["one", "two", "three"]
+
+
+async def test_start_reply_and_delta_burst_in_one_read(app):
+    import json
+
+    from tests.test_codex_app_server import _feed, _settle, make_client
+
+    client, reader, writer = make_client(notification_handler=app.send)
+    _patch_ensure(app.session, client)
+    task = asyncio.create_task(app.session._exec_codex_app_server("request"))
+    try:
+        await _settle()
+        request, = writer.frames()
+        assert request["method"] == "thread/start"
+        _feed(reader, {"id": request["id"], "result": {"thread": {"id": "thr-1"}}})
+        await _settle()
+        start = writer.frames()[-1]
+        assert start["method"] == "turn/start"
+        frames = [{"id": start["id"], "result": {"turn": {"id": "t0"}}}]
+        expected = [str(i) for i in range(1000)]
+        for method, params in [*(delta("t0", text) for text in expected), completed("t0")]:
+            frames.append({"method": method, "params": params})
+        # One reader wake-up: no opportunity for the caller to consume the
+        # start response between the response frame and subsequent deltas.
+        reader.feed_data(b"".join((json.dumps(frame) + "\n").encode() for frame in frames))
+        result = await asyncio.wait_for(task, 3)
+        assert not result.failed and not result.errors
+        assert [e["delta"] for e in app.events if e["type"] == "assistant_delta"] == expected
+        assert [f["method"] for f in writer.frames()] == ["thread/start", "turn/start"]
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await client.close()
