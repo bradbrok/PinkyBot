@@ -376,8 +376,13 @@ def _make_mock_tmux(*, has_session_initial: bool = False) -> MagicMock:
             return has_session_initial
         return call_number % 2 == 0
 
+    async def _new_session(*, before_dispatch=None, **kwargs):
+        if before_dispatch is not None:
+            before_dispatch()
+        return _ok()
+
     tmux.has_session = AsyncMock(side_effect=_has_session)
-    tmux.new_session = AsyncMock(return_value=_ok())
+    tmux.new_session = AsyncMock(side_effect=_new_session)
     tmux.kill_session = AsyncMock(return_value=_ok())
     tmux.rename_session = AsyncMock(return_value=_ok())
     tmux.send_keys = AsyncMock(return_value=_ok())

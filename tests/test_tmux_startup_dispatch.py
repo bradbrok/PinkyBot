@@ -42,7 +42,7 @@ async def managed(tmp_path, monkeypatch):
         initialize(session, *args, **kwargs)
         session._skip_wake_prompt_for_tests = True
         session._prepare_tmux_spawn = Mock()
-        session._build_claude_cmd = Mock(return_value="exec /bin/sleep 90")
+        session._build_claude_cmd = Mock(return_value="/bin/sleep 90")
         session._build_repl_env = Mock(return_value={})
         session._start_tailer = AsyncMock()
         sessions.append(session)
