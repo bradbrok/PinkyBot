@@ -543,14 +543,30 @@ def test_idle_trace_scan_must_not_delay_replay_scheduling(registry, monkeypatch)
     assert replays == ["review-worker"]
     assert registry._fire_trace.flush()
 
-    with exclusive_until_signal(registry._db_path) as (release, _):
-        def record_replay(name):
-            replays.append(name)
-            release()
+    # A scan can swallow SQLITE_BUSY and still schedule replay. Both readers
+    # must outwait the watchdog, including when the trace attaches the ledger.
+    open_store = ft.open_store_connection
 
-        monkeypatch.setattr(scheduler, "replay_pending_for_agent", record_replay)
-        scheduler.notify_agent_idle("review-worker")
-        assert replays == ["review-worker", "review-worker"]
+    def open_trace(catalog, name, database, **kwargs):
+        db = open_store(catalog, name, database, **kwargs)
+        if name == "schedule_fire_trace_read" and database == registry._fire_trace.path:
+            db.execute("PRAGMA busy_timeout=60000")
+        return db
+
+    monkeypatch.setattr(ft, "open_store_connection", open_trace)
+    old_timeout = registry._db.execute("PRAGMA busy_timeout").fetchone()[0]
+    registry._db.execute("PRAGMA busy_timeout=60000")
+    try:
+        with exclusive_until_signal(registry._db_path) as (release, _):
+            def record_replay(name):
+                replays.append(name)
+                release()
+
+            monkeypatch.setattr(scheduler, "replay_pending_for_agent", record_replay)
+            scheduler.notify_agent_idle("review-worker")
+            assert replays == ["review-worker", "review-worker"]
+    finally:
+        registry._db.execute(f"PRAGMA busy_timeout={old_timeout}")
 
 
 def test_trace_storage_has_own_file_and_read_only_ledger(registry):
