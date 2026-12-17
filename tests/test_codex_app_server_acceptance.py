@@ -67,6 +67,8 @@ async def start(session, reader, writer, prompt, accept, *, block=False):
 def reply(reader, request_id, *, response="success", burst=False):
     if response == "success":
         _feed(reader, {"id": request_id, "result": {"turn": {"id": "current"}}})
+    elif response == "bare":
+        _feed(reader, {"id": request_id})
     elif response == "error":
         _feed(reader, {"id": request_id, "error": {"code": -1, "message": "rejected"}})
     else:
@@ -85,7 +87,7 @@ def complete(reader):
 
 @pytest.mark.parametrize("edge", ["eof", "cancel", "disconnect"])
 @pytest.mark.parametrize("burst", [False, True], ids=["quiet", "burst"])
-@pytest.mark.parametrize("response", ["success", "error", "missing"])
+@pytest.mark.parametrize("response", ["success", "bare", "error", "missing"])
 async def test_blocked_drain_replay_depends_on_reply(ledger, tmp_path, edge, burst, response):
     row = fire(ledger)
     owner = ScheduleWakeReceipt(ledger, row.schedule_id, row.fired_at)
@@ -108,7 +110,7 @@ async def test_blocked_drain_replay_depends_on_reply(ledger, tmp_path, edge, bur
 
     stored = ledger.get_schedule_wake_by_fire(row.schedule_id, row.fired_at)
     pending = {r.id for r in ledger.list_pending_schedule_wakes("worker")}
-    accepted = response == "success"
+    accepted = response in ("success", "bare")
     confirms = confirm.call_count
 
     async with worker(tmp_path) as (fresh, reader, second):
