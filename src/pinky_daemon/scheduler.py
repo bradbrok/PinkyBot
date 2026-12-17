@@ -364,7 +364,7 @@ class ScheduleWakeReceipt:
             pasted_prompt=prompt,
         )
 
-    def accept(self) -> bool:
+    def accept(self, *, track_turn: bool = False) -> bool:
         """Commit the positive receipt synchronously and idempotently."""
         return self._registry.confirm_pending_schedule_wake_by_fire(
             self.schedule_id,
@@ -372,7 +372,22 @@ class ScheduleWakeReceipt:
             delivered_at=time.time(),
             trace_matched_by=self._trace_matched_by,
             evidence=self._trace_evidence,
+            track_turn=track_turn,
         )
+
+    def record_turn_end(self) -> None:
+        """The transport observed the end of the turn that accepted this fire."""
+        try:
+            self._registry.mark_schedule_wake_turn_ended(
+                self.schedule_id, self.fired_at, ended_at=time.time(),
+            )
+        except Exception as exc:
+            # Leave the warning visible without failing the turn or changing delivery.
+            _log(
+                f"scheduler: turn end write failed for schedule #{self.schedule_id} "
+                f"fired_at={self.fired_at}: {type(exc).__name__}"
+            )
+
 
 class AgentScheduler:
     """Background scheduler for agent wake schedules and heartbeats.

@@ -945,6 +945,12 @@ class AgentSchedule:
         }
 
 
+_SCHEDULE_WAKE_SELECT = """SELECT id, schedule_id, agent_name, schedule_name, prompt,
+    fired_at, created_at, attempts, parked_at, accepted_at, failed_at, last_error,
+    abandoned_at, drain_parked_at, released_at, pasted_at, pasted_session_id, pasted_prompt,
+    turn_ended_at FROM pending_schedule_wakes"""
+
+
 @dataclass
 class PendingScheduleWake:
     """One durable exact-fire scheduler ledger record.
@@ -976,6 +982,8 @@ class PendingScheduleWake:
     pasted_at: float = 0.0
     pasted_session_id: str = ""
     pasted_prompt: str = ""
+    # NULL for legacy or untracked receipts, zero while the accepting turn is open.
+    turn_ended_at: float | None = None
 
     @property
     def name(self) -> str:
@@ -1021,6 +1029,7 @@ class PendingScheduleWake:
             "pasted_at": self.pasted_at,
             "pasted_session_id": self.pasted_session_id,
             "pasted_prompt": self.pasted_prompt,
+            "turn_ended_at": self.turn_ended_at,
             "state": self.ledger_state,
         }
 
@@ -1810,6 +1819,7 @@ class AgentRegistry:
                 pasted_at REAL NOT NULL DEFAULT 0,
                 pasted_session_id TEXT NOT NULL DEFAULT '',
                 pasted_prompt TEXT NOT NULL DEFAULT '',
+                turn_ended_at REAL,
                 FOREIGN KEY (agent_name) REFERENCES agents(name) ON DELETE CASCADE,
                 UNIQUE(schedule_id, fired_at)
             );
@@ -2352,6 +2362,7 @@ class AgentRegistry:
             ("pasted_at", "REAL NOT NULL DEFAULT 0"),
             ("pasted_session_id", "TEXT NOT NULL DEFAULT ''"),
             ("pasted_prompt", "TEXT NOT NULL DEFAULT ''"),
+            ("turn_ended_at", "REAL"),
         ]
         for col, typedef in wake_migrations:
             if col not in wake_existing:
@@ -6029,12 +6040,7 @@ except Exception as exc:
         self, schedule_id: int, fired_at: float
     ):
         return self._db.execute(
-            """SELECT id, schedule_id, agent_name, schedule_name, prompt,
-                      fired_at, created_at, attempts, parked_at, accepted_at,
-                      failed_at, last_error, abandoned_at, drain_parked_at, released_at,
-                      pasted_at, pasted_session_id, pasted_prompt
-               FROM pending_schedule_wakes
-               WHERE schedule_id=? AND fired_at=?""",
+            _SCHEDULE_WAKE_SELECT + " WHERE schedule_id=? AND fired_at=?",
             (schedule_id, fired_at),
         ).fetchone()
 
@@ -6073,15 +6079,7 @@ except Exception as exc:
                 ),
             )
             created = cursor.rowcount > 0
-            row = self._db.execute(
-                """SELECT id, schedule_id, agent_name, schedule_name, prompt,
-                          fired_at, created_at, attempts, parked_at, accepted_at,
-                          failed_at, last_error, abandoned_at, drain_parked_at, released_at,
-                      pasted_at, pasted_session_id, pasted_prompt
-                   FROM pending_schedule_wakes
-                   WHERE schedule_id=? AND fired_at=?""",
-                (schedule_id, fired_at),
-            ).fetchone()
+            row = self._select_schedule_wake_by_fire(schedule_id, fired_at)
             self._db.commit()
         if created:
             trace_event(self, "enqueue", fire_id=row[0], schedule_id=schedule_id,
@@ -6122,11 +6120,7 @@ except Exception as exc:
         to inspect those records alongside the active replay outbox
         (drain-parked rows are non-terminal but carry no retry pressure).
         """
-        sql = """SELECT id, schedule_id, agent_name, schedule_name, prompt,
-                        fired_at, created_at, attempts, parked_at, accepted_at,
-                        failed_at, last_error, abandoned_at, drain_parked_at, released_at,
-                      pasted_at, pasted_session_id, pasted_prompt
-                 FROM pending_schedule_wakes"""
+        sql = _SCHEDULE_WAKE_SELECT
         conditions: list[str] = []
         params: list = []
         if agent_name is not None:
@@ -6141,6 +6135,20 @@ except Exception as exc:
             sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY fired_at ASC, id ASC"
         rows = self._db.execute(sql, params).fetchall()
+        return [PendingScheduleWake(*row) for row in rows]
+
+    def list_schedule_wakes_for_context(
+        self, agent_name: str, *, accepted_after: float
+    ) -> list[PendingScheduleWake]:
+        """Read pending and interrupted wakes together, without expanding the replay outbox."""
+        rows = self._db.execute(
+            _SCHEDULE_WAKE_SELECT + """
+            WHERE agent_name=? AND (
+                accepted_at=0 OR (turn_ended_at=0 AND accepted_at>?)
+            )
+            ORDER BY fired_at, id""",
+            (agent_name, accepted_after),
+        ).fetchall()
         return [PendingScheduleWake(*row) for row in rows]
 
     def get_pending_schedule_wake_health(
@@ -6213,11 +6221,7 @@ except Exception as exc:
             "drain-parked",
         }:
             raise ValueError(f"invalid scheduler wake ledger state: {state}")
-        sql = """SELECT id, schedule_id, agent_name, schedule_name, prompt,
-                        fired_at, created_at, attempts, parked_at, accepted_at,
-                        failed_at, last_error, abandoned_at, drain_parked_at, released_at,
-                      pasted_at, pasted_session_id, pasted_prompt
-                 FROM pending_schedule_wakes"""
+        sql = _SCHEDULE_WAKE_SELECT
         conditions: list[str] = []
         params: list = []
         if agent_name is not None:
@@ -6570,8 +6574,9 @@ except Exception as exc:
         delivered_at: float = 0.0,
         trace_matched_by: str = "on_accept",
         evidence: str = "",
+        track_turn: bool = False,
     ) -> bool:
-        """Atomically persist acceptance for one exact fire before replay."""
+        """Only the first acceptance can opt a fire into turn tracking."""
         timestamp = delivered_at or time.time()
         with self._rmw_lock:
             row = self._db.execute(
@@ -6592,14 +6597,16 @@ except Exception as exc:
             schedule_missing = schedule_update.rowcount == 0
             self._db.execute(
                 """UPDATE pending_schedule_wakes
-                   SET accepted_at=CASE
+                   SET turn_ended_at=CASE
+                           WHEN accepted_at=0 AND ? THEN 0 ELSE turn_ended_at END,
+                       accepted_at=CASE
                            WHEN accepted_at=0 THEN ? ELSE accepted_at END,
                        parked_at=0,
                        abandoned_at=0,
                        drain_parked_at=0,
                        last_error=''
                    WHERE schedule_id=? AND fired_at=?""",
-                (timestamp, schedule_id, fired_at),
+                (track_turn, timestamp, schedule_id, fired_at),
             )
             # A durable positive receipt is release evidence for every
             # other drain-parked row this agent holds (#635, #991 seam).
@@ -6624,6 +6631,18 @@ except Exception as exc:
                 f"fired_at={fired_at}{evidence_suffix}"
             )
         return True
+
+    def mark_schedule_wake_turn_ended(
+        self, schedule_id: int, fired_at: float, *, ended_at: float
+    ) -> None:
+        """Close only this tracked receipt, without changing any delivery state."""
+        with self._rmw_lock:
+            self._db.execute(
+                """UPDATE pending_schedule_wakes SET turn_ended_at=?
+                   WHERE schedule_id=? AND fired_at=? AND accepted_at>0 AND turn_ended_at=0""",
+                (ended_at, schedule_id, fired_at),
+            )
+            self._db.commit()
 
     def discard_pending_schedule_wake(
         self,

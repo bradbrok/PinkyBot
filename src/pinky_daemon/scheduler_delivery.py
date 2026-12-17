@@ -1,7 +1,18 @@
-"""Shared finite scheduler busy-wait policy."""
+"""Shared scheduler delivery policy and turn receipt handling."""
 
 import math
 import os
+from collections.abc import Callable
+
+
+def accept_in_turn(on_accept) -> tuple[bool, Callable[[], None] | None]:
+    """Return the exact fire's completion callback only for a tracked acceptance."""
+    owner = getattr(on_accept, "__self__", None)
+    record_end = getattr(owner, "record_turn_end", None)
+    if not callable(record_end):
+        return on_accept(), None
+    accepted = on_accept(track_turn=True)
+    return accepted, record_end if accepted is True else None
 
 
 def scheduler_busy_delay(value=None) -> float:
