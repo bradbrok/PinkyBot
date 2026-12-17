@@ -65,7 +65,7 @@ async def test_appserver_never_replays_after_resume_succeeds(tmp_path, phase):
     requests = []
     tools = []
 
-    async def request(method, params):
+    async def request(method, params, *, on_success=None):
         requests.append((method, params))
         if method == "thread/resume":
             return {"thread": {"id": "saved-thread"}}
@@ -77,6 +77,8 @@ async def test_appserver_never_replays_after_resume_succeeds(tmp_path, phase):
             })
         if phase != "accepted_turn":
             raise CodexAppServerError("transport EOF after submission")
+        if on_success:
+            on_success()
         await ss._on_appserver_notification("turn/completed", {
             "threadId": "saved-thread", "turn": {"id": "turn-1", "status": "failed",
             "error": {"message": "model failed after acceptance"}},
@@ -213,7 +215,7 @@ async def test_missing_rollout_retries_once_before_turn_start(tmp_path, fresh_fa
     ss._on_resume_handle = persist
     requests = []
 
-    async def request(method, params):
+    async def request(method, params, *, on_success=None):
         requests.append((method, params))
         if method == "thread/resume":
             assert params["threadId"] == MISSING_THREAD
@@ -228,6 +230,8 @@ async def test_missing_rollout_retries_once_before_turn_start(tmp_path, fresh_fa
                 raise CodexAppServerError("Authentication required", code=-32000)
             return {"thread": {"id": FRESH_THREAD}}
         assert method == "turn/start"
+        if on_success:
+            on_success()
         await ss._on_appserver_notification("turn/completed", {
             "threadId": FRESH_THREAD, "turn": {"id": "one", "status": "completed"},
         })

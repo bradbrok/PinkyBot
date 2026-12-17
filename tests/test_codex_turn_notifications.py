@@ -69,7 +69,7 @@ async def app(tmp_path, monkeypatch):
     transport_failure = asyncio.get_running_loop().create_future()
     client.fail_transport = transport_failure.set_exception
 
-    async def request(method, params=None, *, timeout=600):
+    async def request(method, params=None, *, timeout=600, on_success=None):
         if method != "turn/start":
             return await _FakeAppClient.request(client, method, params, timeout=timeout)
         turn_id = f"t{state.starts}"
@@ -80,6 +80,8 @@ async def app(tmp_path, monkeypatch):
             await transport_failure
         if state.fail:
             raise state.fail
+        if on_success:
+            on_success()
         return {"turn": {} if state.omit_id else {"id": turn_id}}
 
     client.request = request
