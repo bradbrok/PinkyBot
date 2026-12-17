@@ -241,3 +241,28 @@ async def test_thread_reply_during_blocked_drain_cannot_submit_after_overflow(tu
     assert turn.methods() == ["thread/resume" if resume else "thread/start"]
     turn.render.assert_not_called()
     assert turn.delivery.result() is False
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["thread-pending", "turn-accepted"])
+async def test_overflow_stops_buffered_thread_notification(turn, accepted):
+    await turn.begin(thread_only=not accepted)
+    session = turn.session
+
+    def handles():
+        return session.codex_session_id, session.resume_handle, session._pending_resume_handle_update
+
+    before = handles()
+    dispatched = AsyncMock(wraps=session._on_appserver_notification)
+    turn.client._notification_handler = dispatched
+    # Queue all frames before waking the reader.
+    if accepted:
+        turn.reply(turn={"id": "current"})
+    turn.overflow()
+    _feed(turn.reader, {"method": "thread/started", "params": {"thread": {"id": "late-thread"}}})
+
+    result = await asyncio.wait_for(turn.task, 1)
+    assert result.failed and "overflow" in result.errors[0]
+    assert turn.delivery.result() is accepted
+    assert handles() == before
+    # Resume filtering can hide a late frame after dispatch. The reader must stop first.
+    assert "thread/started" not in [call.args[0] for call in dispatched.await_args_list]
