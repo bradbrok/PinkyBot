@@ -23,6 +23,7 @@ import math
 import os
 import shlex
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pinky_daemon import codex_launch_env, resume_recovery
@@ -47,6 +48,7 @@ from pinky_daemon.codex_home import (
 from pinky_daemon.codex_mcp_env import mcp_cli_config
 from pinky_daemon.context_estimator import ContextTextEstimator
 from pinky_daemon.effort import CLI_EFFORT_LEVELS
+from pinky_daemon.scheduler_delivery import accept_in_turn
 from pinky_daemon.sessions import SessionUsage
 from pinky_daemon.streaming_session import (
     StreamingSessionConfig,
@@ -604,11 +606,12 @@ class CodexSession(TransportReplacementMixin):
         self,
         receipt: asyncio.Future[bool] | None,
         scheduler_accept=None,
-    ) -> None:
+    ) -> Callable[[], bool] | None:
         """Persist the exact-fire receipt before resolving the Future True."""
+        record_end = None
         if scheduler_accept is not None:
             try:
-                persisted = scheduler_accept()
+                persisted, record_end = accept_in_turn(scheduler_accept)
             except Exception as exc:
                 persisted = False
                 _log(
@@ -625,6 +628,7 @@ class CodexSession(TransportReplacementMixin):
                     "positive evidence; suppressing unsafe replay"
                 )
         self._resolve_scheduler_delivery(receipt, True)
+        return record_end
 
     async def _queue_external_message(
         self,
@@ -1133,7 +1137,7 @@ class CodexSession(TransportReplacementMixin):
             # The exact prompt has crossed the exec transport boundary.
             # Merely acquiring _exec_lock or spawning the process is not a
             # receipt: stdin write+drain+EOF is the first observed acceptance.
-            self._accept_scheduler_delivery(
+            record_end = self._accept_scheduler_delivery(
                 scheduler_delivery, scheduler_accept
             )
 
@@ -1169,6 +1173,8 @@ class CodexSession(TransportReplacementMixin):
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if record_end and event.get("type") == "turn.completed" and not result.failed:
+                        record_end()
                     await self._handle_event(event, result)
 
             await asyncio.wait_for(_read_and_parse(), timeout=600)
@@ -1505,6 +1511,7 @@ class CodexSession(TransportReplacementMixin):
         loop = asyncio.get_running_loop()
         self._active_turn_result = result
         self._turn_done = loop.create_future()
+        self._scheduler_completed_turn_id = None
         self._appserver_last_usage = {}
         self._appserver_execution_observed = False
 
@@ -1598,16 +1605,21 @@ class CodexSession(TransportReplacementMixin):
             effort = self._appserver_effort()
             if effort:
                 turn_params["effort"] = effort
-            await request("turn/start", turn_params)
+            started = await request("turn/start", turn_params)
             # Successful turn/start response is the app-server's exact prompt
             # acceptance edge. Thread start/resume alone is not sufficient.
-            self._accept_scheduler_delivery(
+            record_end = self._accept_scheduler_delivery(
                 scheduler_delivery, scheduler_accept
             )
 
             # turn/start returns immediately; notifications drive the turn.
             # _on_appserver_notification resolves _turn_done on turn/completed.
             await asyncio.wait_for(self._turn_done, timeout=(max(0, operation.deadline - time.monotonic()) if resume_recovery.enabled() else 600))
+            if record_end and not result.failed:
+                start_id = ((started or {}).get("turn") or {}).get("id")
+                end_id = self._scheduler_completed_turn_id
+                if not start_id or not end_id or start_id == end_id:
+                    record_end()
 
         except asyncio.TimeoutError:
             result.failed = True
@@ -1731,6 +1743,8 @@ class CodexSession(TransportReplacementMixin):
 
         event = self._appserver_to_event(method, params)
         if event is not None and self._active_turn_result is not None:
+            if method == "turn/completed" and self._turn_done and not self._turn_done.done():
+                self._scheduler_completed_turn_id = (params.get("turn") or {}).get("id")
             await self._handle_event(event, self._active_turn_result)
 
     async def _on_appserver_request(self, method: str, params: dict) -> dict:

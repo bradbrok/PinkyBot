@@ -4342,8 +4342,26 @@ def create_api(
         try:
             owed = []
             now = time.time()
-            for row in agents.list_pending_schedule_wakes(agent_name, include_parked=True):
-                if row.pasted_at:
+            for row in agents.list_schedule_wakes_for_context(
+                agent_name, accepted_after=now - ABANDONED_PASTE_OWED_WINDOW_SECONDS,
+            ):
+                if row.accepted_at:
+                    schedule = agents.get_schedule(row.schedule_id)
+                    # Acceptance advances the high-water mark to this very fire.
+                    if (
+                        schedule is not None
+                        and not schedule.one_shot
+                        and not schedule.direct_send
+                        and row.fired_at < schedule.last_accepted_fired_at
+                    ):
+                        continue
+                    owed.append(
+                        f"- {row.name} (pending #{row.id}, fired_at={row.fired_at}): "
+                        "reached the previous session, but that turn failed or was cut off "
+                        "by the restart. "
+                        "It may not have run. Check before redoing."
+                    )
+                elif row.pasted_at:
                     if row.parked_at > 0:
                         continue
                     if (

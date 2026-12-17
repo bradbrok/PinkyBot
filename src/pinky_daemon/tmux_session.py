@@ -113,7 +113,7 @@ from pinky_daemon.effort import EFFORT_LEVELS, is_ultracode, resolve_cli_effort
 from pinky_daemon.isolated_files import open_owned_transcript
 from pinky_daemon.pricing import compute_cost_from_usage
 from pinky_daemon.runtime_model_catalog import ModelCatalogError
-from pinky_daemon.scheduler_delivery import scheduler_busy_delay
+from pinky_daemon.scheduler_delivery import accept_in_turn, scheduler_busy_delay
 from pinky_daemon.sessions import SessionUsage
 from pinky_daemon.streaming_session import (
     StreamingSessionConfig,
@@ -2557,6 +2557,11 @@ class TmuxSession(TransportReplacementMixin):
         # turns. Exact-content tickets survive a racing Stop that retires the local
         # turn object before Claude emits its dequeue row (#1098).
         self._scheduler_pending_turns: list[_QueuedTurn] = []
+        # Transcript order owns these receipts. A fold can join the running
+        # turn even when its own routing entry is further back in the FIFO.
+        self._scheduler_turn_ends: list[Callable[[], bool]] = []
+        self._scheduler_turn_id: str | None = None
+        self._scheduler_stop_id: str | None = None
         self._unreceipted_scheduler_pastes: list[_UnreceiptedSchedulerPaste] = []
         self._pane_queue_operations: deque[_QueuedPromptEvidence] = deque()
         self._pane_dequeued_turns: deque[_DequeuedPromptEvidence] = deque()
@@ -6962,6 +6967,15 @@ class TmuxSession(TransportReplacementMixin):
         # wait_for_completion=True. (Dymok #618 review.)
         await self._enqueue_internal_prompt(prompt, reason="context_autorestart_nudge")
 
+    def _take_scheduler_turn_ends(self) -> list[Callable[[], bool]]:
+        """Keep receipts on their own turn if a late Codex terminal marker arrives."""
+        stop_id, self._scheduler_stop_id = self._scheduler_stop_id, None
+        if stop_id and self._scheduler_turn_id and stop_id != self._scheduler_turn_id:
+            return []
+        self._scheduler_turn_id = None
+        ends, self._scheduler_turn_ends = self._scheduler_turn_ends, []
+        return ends
+
     async def _handle_turn_complete(self, response: TurnResponse) -> None:
         """Tailer callback — fired once per ``stop_hook_summary`` entry.
 
@@ -6998,6 +7012,17 @@ class TmuxSession(TransportReplacementMixin):
         twist (route to wrong chat from an empty/zero state).
         """
         # ── Critical section: synchronous deque mutation + signals ────
+        # Commit before callbacks can trigger a restart, including when an
+        # earlier Stop already popped the routing entry before dequeue.
+        # Detach even on failure so an unrelated successful turn cannot close it.
+        turn_ends = self._take_scheduler_turn_ends()
+        if turn_ends and not response.prevented_continuation and response.stop_reason in (
+            "", "end_turn", "stop_sequence", "stop_hook_summary", "task_complete",
+        ):
+            for record_end in turn_ends:
+                if not record_end():
+                    # Don't wait out another busy timeout for each folded wake.
+                    break
         # #731: a Stop hook means the model yielded — no foreground tool is
         # executing, so any remaining in-flight tool entries are leaked (a lost
         # PostToolUse finish-POST). Clear them here so the next turn's wedge
@@ -7304,6 +7329,7 @@ class TmuxSession(TransportReplacementMixin):
         sid_ctx = f" [session_id={session_id}]" if session_id else ""
 
         if not self._inflight_metas:
+            self._scheduler_turn_ends.clear()
             _log(
                 f"tmux[{self.agent_name}]: StopFailure ({error_type}) with no "
                 f"in-flight turn — idempotent no-op{sid_ctx}"
@@ -7715,6 +7741,9 @@ class TmuxSession(TransportReplacementMixin):
                 )
             # Keep the instance — notify_tail() before next spawn is a no-op
             # but reusing the instance preserves stats across reconnects.
+        # A replacement pane's first Stop cannot finish the interrupted turn.
+        self._scheduler_turn_ends.clear()
+        self._scheduler_turn_id = self._scheduler_stop_id = None
 
     def _project_dir(self) -> Path:
         """Return Claude Code's ``~/.claude/projects/<encoded-cwd>`` path
@@ -11308,7 +11337,7 @@ class TmuxSession(TransportReplacementMixin):
     def _mark_transport_accepted(
         self, turn: _QueuedTurn | None, *, evidence: str = ""
     ) -> bool:
-        """Resolve exact receipts only on observed pane acceptance."""
+        """Late probes can prove acceptance without identifying a live turn."""
         if turn is None:
             return False
         if turn.transport_accepted:
@@ -11324,7 +11353,12 @@ class TmuxSession(TransportReplacementMixin):
                 turn, "accept_source", matched_by="transcript_receipt", evidence=evidence,
             )
             try:
-                persisted = turn.scheduler_accept()
+                if evidence in ("idle_phantom_probe", "pending_paste_probe", "redelivery_recheck"):
+                    persisted = turn.scheduler_accept()
+                else:
+                    persisted, record_end = accept_in_turn(turn.scheduler_accept)
+                    if record_end is not None:
+                        self._scheduler_turn_ends.append(record_end)
             except Exception as exc:
                 persisted = False
                 _log(

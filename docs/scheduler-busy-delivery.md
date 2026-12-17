@@ -25,6 +25,14 @@ schedule. The check reads the schedule as it is configured now and keeps no
 history: removing the schedule or switching it to direct sending brings a hidden
 line back. The listing ends for good when the ledger row is pruned.
 
+Acceptance means the session read the prompt. The tmux transports, Codex exec
+and Codex app-server also record when the accepting turn finishes successfully.
+A folded prompt belongs to the running turn. If that turn fails, is interrupted
+or loses its session, restart context warns that the work may still be due.
+The warning expires 24 hours after acceptance or when a later fire of the same
+recurring schedule is accepted. Accepted wakes never replay. Older receipts,
+SDK injection and late probes without a known turn keep their existing behavior.
+
 A past-deadline paste has a fresh acceptance window from the paste handoff.
 Only existing transcript or queue-dequeue evidence grants acceptance. Released
 rows also receive a fresh first receipt window. Neither change resets the
