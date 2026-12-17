@@ -305,6 +305,7 @@ class CodexSession(TransportReplacementMixin):
         self._turn_done: asyncio.Future | None = None
         self._appserver_turn_id: str | None = None
         self._early_turn_events: deque[tuple[str, dict, str | None]] | None = None
+        self._early_transport_close: CodexAppServerError | None = None
         self._finished_turn_ids: deque[str] = deque(maxlen=32)
         self._logged_stale_turn_ids: deque[str] = deque(maxlen=32)
         self._appserver_terminal_stream_tasks: set[asyncio.Task[None]] = set()
@@ -1299,13 +1300,16 @@ class CodexSession(TransportReplacementMixin):
 
         generation = object()
         self._appserver_generation = generation
+        # A replacement server can reuse IDs from the previous process.
+        self._finished_turn_ids.clear()
+        self._logged_stale_turn_ids.clear()
 
         async def notification(method, params):
-            if not resume_recovery.enabled() or self._appserver_generation is generation:
+            if self._appserver_generation is generation:
                 await self._on_appserver_notification(method, params)
 
         def closed(error):
-            if not resume_recovery.enabled() or self._appserver_generation is generation:
+            if self._appserver_generation is generation:
                 self._on_appserver_transport_closed(error)
 
         async def _spawn_and_initialize() -> None:
@@ -1640,7 +1644,7 @@ class CodexSession(TransportReplacementMixin):
                     method, params, turn_id = self._early_turn_events.popleft()
                     if not self._stale_appserver_turn(turn_id):
                         await self._apply_appserver_notification(method, params, turn_id)
-                self._early_turn_events = None
+                self._finish_early_events()
                 await self._turn_done
             if record_end and not result.failed:
                 record_end()
@@ -1710,7 +1714,7 @@ class CodexSession(TransportReplacementMixin):
                 )
             self._resolve_scheduler_delivery(scheduler_delivery, False)
             self._active_turn_result = None
-            self._early_turn_events = None
+            self._finish_early_events()
             self._appserver_turn_id = None
             if (
                 self._turn_done is not None
@@ -1726,8 +1730,19 @@ class CodexSession(TransportReplacementMixin):
 
         return result
 
+    def _finish_early_events(self) -> None:
+        self._early_turn_events = None
+        error, self._early_transport_close = self._early_transport_close, None
+        if error is not None:
+            self._on_appserver_transport_closed(error)
+
     def _on_appserver_transport_closed(self, error: CodexAppServerError) -> None:
         """Wake an accepted turn immediately when the transport disappears."""
+        # The reader can see the start reply, final item, completion and EOF
+        # before the awaiting task resumes. Preserve that wire order.
+        if self._early_turn_events:
+            self._early_transport_close = error
+            return
         active_turn = self._turn_done is not None and not self._turn_done.done()
         _log(
             f"app_server_transport_closed agent={self.agent_name} "
