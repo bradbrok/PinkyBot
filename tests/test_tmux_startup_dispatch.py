@@ -88,8 +88,8 @@ def commands(session):
 
 
 @pytest.mark.parametrize("fence", [None, "PINKY_RESUME_FAILSAFE", "PINKY_SESSION_CLASS_REBUILD"])
-@pytest.mark.parametrize("failure", ["cancel", "timeout"])
-async def test_staging_interruption_preserves_registered_peer(managed, monkeypatch, fence, failure):
+@pytest.mark.parametrize("failure", ["cancel", "timeout", "duplicate"])
+async def test_staging_race_preserves_registered_peer(managed, monkeypatch, fence, failure):
     app, sessions, pane = managed
     broker = app.state.broker
     if fence:
@@ -144,23 +144,46 @@ async def test_staging_interruption_preserves_registered_peer(managed, monkeypat
         assert candidate is not peer and candidate._session_name == peer._session_name
         before = pane(peer)
         assert before and before.endswith(" 0") and peer.state == SessionState.CONNECTED
+
+        debts = closure_value(app, "_candidate_cleanup_debts")
+        observed = []
+        disconnect = candidate.disconnect
+
+        async def cleanup(**kwargs):
+            observed.append(debts.get(("sample", "main")))
+            await disconnect(**kwargs)
+
+        candidate.disconnect = cleanup
         if failure == "cancel":
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await first
-        else:
+        elif failure == "timeout":
             budgets[0].reschedule(loop.time())
             with pytest.raises(RuntimeError, match="cold-start timed out") as error:
                 await asyncio.wait_for(first, 10)
             assert isinstance(error.value.__cause__, TimeoutError)
+        else:
+            release.set()
+            with pytest.raises(RuntimeError) as error:
+                await asyncio.wait_for(first, 10)
+            assert str(error.value) == (
+                f"tmux new-session failed: rc=1 stderr='duplicate session: {peer._session_name}'"
+            )
+        if not fence:
+            # Only the outer connect timeout automatically disconnects an
+            # unfenced candidate. Exercise that same cleanup decision here.
+            await api._disconnect_failed_startup(candidate)
         assert candidate.state == SessionState.DEAD
         assert broker._streaming[peer.agent_name]["main"] is peer
         assert peer.state == SessionState.CONNECTED
-        assert "new-session" not in commands(candidate) and not paths[0].exists()
+        assert commands(candidate).count("new-session") == int(failure == "duplicate")
+        assert not paths[0].exists()
         assert pane(peer) == before
         assert "kill-session" not in commands(candidate)
         persist.assert_not_called()
-        assert not closure_value(app, "_candidate_cleanup_debts")
+        assert observed == [None] and not debts
+        assert not candidate._spawn_cleanup_debt_path().exists()
     finally:
         release.set()
         if not first.done():
@@ -168,6 +191,33 @@ async def test_staging_interruption_preserves_registered_peer(managed, monkeypat
         await asyncio.gather(first, return_exceptions=True)
         if entered.is_set():
             await asyncio.wait_for(done.wait(), 10)
+
+
+@pytest.mark.parametrize("rc, stderr", [
+    (1, "command failed"),
+    (1, "duplicate session: other"),
+    (125, "duplicate session: pinky-codex-sample"),
+])
+async def test_uncertain_dispatch_failure_reaps_live_child(managed, monkeypatch, rc, stderr):
+    app, sessions, pane = managed
+    monkeypatch.setenv("PINKY_RESUME_FAILSAFE", "1")
+    run = tm._TmuxControl._run
+
+    async def intercept(control, command, *args, **kwargs):
+        result = await run(control, command, *args, **kwargs)
+        if command == "new-session":
+            # Model a runner reporting failure after tmux created the child.
+            assert result.ok and pane(sessions[0])
+            return tm.TmuxCommandResult(rc, "", stderr)
+        return result
+
+    monkeypatch.setattr(tm._TmuxControl, "_run", intercept)
+    with pytest.raises(RuntimeError) as error:
+        await app.state.broker._ensure_session_callback("sample")
+    assert str(error.value) == f"tmux new-session failed: rc={rc} stderr={stderr!r}"
+    session, = sessions
+    assert not session._preserve_tmux_on_startup_cleanup
+    assert not pane(session) and commands(session).count("kill-session") == 1
 
 
 async def test_cancel_after_dispatch_rolls_back_live_child(managed, monkeypatch):

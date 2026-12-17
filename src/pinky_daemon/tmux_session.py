@@ -4625,6 +4625,14 @@ class TmuxSession(TransportReplacementMixin):
             )
             launch_env = result.launch_env
             if not result.ok:
+                # A peer can claim the name during staging. Only tmux's
+                # explicit refusal proves this dispatch created no child.
+                if (
+                    "before_dispatch" in options
+                    and result.returncode == 1
+                    and result.stderr.strip() == f"duplicate session: {self._tmux.session_name}"
+                ):
+                    self._preserve_tmux_on_startup_cleanup = True
                 raise RuntimeError(
                     f"tmux new-session failed: rc={result.returncode} "
                     f"stderr={result.stderr.strip()!r}"
