@@ -2621,20 +2621,16 @@ class AgentRegistry:
         self._seed_models(added_write_columns=added_write_columns)
         self._validate_model_catalog()
 
-    def _seed_verified_contacts(self) -> None:
-        if self._write_verified_contacts(commit=True):
-            _log("agent_registry: seeded verified owner contact")
-
-    def _write_verified_contacts(self, *, commit: bool) -> bool:
+    def _seed_verified_contacts(self, *, _commit: bool = True) -> None:
         """Install caller-specified contacts for a finalized registration."""
         marker = "migration:verified_contacts_brad_owner_seed_v1"
         if self.get_setting(marker) == "1":
-            return False
+            return
         if self._db.execute(
             "SELECT 1 FROM agents "
             "WHERE name='barsik' AND registration_finalized=1"
         ).fetchone() is None:
-            return False
+            return
         with self._write_guard():
             cursor = self._db.execute(
                 """INSERT INTO verified_contacts
@@ -2653,9 +2649,10 @@ class AgentRegistry:
                    ON CONFLICT(key) DO UPDATE SET value='1'""",
                 (marker,),
             )
-            if commit:
+            if _commit:
                 self._db.commit()
-        return bool(cursor.rowcount)
+        if cursor.rowcount:
+            _log("agent_registry: seeded barsik Buzz owner verified contact")
 
     def finalize_registration(self, name: str) -> None:
         """Atomically finalize registration and publish its bootstrap state."""
@@ -2668,10 +2665,8 @@ class AgentRegistry:
             )
             if cursor.rowcount == 0:
                 raise KeyError(f"Agent '{name}' not found")
-            seeded = self._write_verified_contacts(commit=False)
+            self._seed_verified_contacts(_commit=False)
             self._db.commit()
-        if seeded:
-            _log("agent_registry: seeded verified owner contact")
 
     def _backfill_runtime_from_provider_url(self) -> None:
         """One-shot migration from legacy provider_url runtime selection."""
@@ -7534,6 +7529,33 @@ except Exception as exc:
 
     # ── Approved Users ─────────────────────────────────────
 
+    def import_approved_users(
+        self, agent_name: str, chat_ids: list[str],
+    ) -> tuple[int, list[tuple[str, Exception]]]:
+        """Apply one import batch and return skipped rows for logging after the lock."""
+        if not chat_ids:
+            return 0, []
+        written = 0
+        skipped = []
+        with self._write_guard():
+            for chat_id in chat_ids:
+                try:
+                    self._db.execute(
+                        """INSERT OR IGNORE INTO approved_users
+                           (agent_name, chat_id, display_name, status, approved_by, created_at, updated_at)
+                           VALUES (?, ?, '', 'approved', 'openclaw-migration', ?, ?)""",
+                        (agent_name, str(chat_id), time.time(), time.time()),
+                    )
+                    # The import report counts successful attempts, including duplicates.
+                    written += 1
+                except Exception as exc:
+                    skipped.append((chat_id, exc))
+            if written:
+                self._db.commit()
+            elif self._db.in_transaction:
+                self._db.rollback()
+        return written, skipped
+
     def approve_user(
         self, agent_name: str, chat_id: str,
         display_name: str = "", approved_by: str = "",
@@ -8916,6 +8938,34 @@ except Exception as exc:
             }
             for r in rows
         ]
+
+    # ── Global Providers ─────────────────────────────────────
+
+    def create_provider(
+        self, provider_id: str, *, name: str, preset: str, provider_url: str,
+        provider_key: str, provider_model: str,
+    ) -> None:
+        now = time.time()
+        self._execute_write(
+            """INSERT INTO providers
+               (id, name, preset, provider_url, provider_key, provider_model, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (provider_id, name, preset, provider_url, provider_key, provider_model, now, now),
+        )
+
+    def update_provider(self, provider_id: str, updates: dict[str, str]) -> None:
+        allowed = {"name", "preset", "provider_url", "provider_key", "provider_model"}
+        if not updates or not updates.keys() <= allowed:
+            raise ValueError("Invalid provider fields")
+        fields = ", ".join(f"{key}=?" for key in updates)
+        self._execute_write(
+            f"UPDATE providers SET {fields}, updated_at=? WHERE id=?",
+            (*updates.values(), time.time(), provider_id),
+        )
+
+    def delete_provider(self, provider_id: str) -> bool:
+        cursor = self._execute_write("DELETE FROM providers WHERE id=?", (provider_id,))
+        return cursor.rowcount > 0
 
     # ── Global Bot Tokens ─────────────────────────────────────
 

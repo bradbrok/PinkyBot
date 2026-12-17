@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import time
 import uuid
 from typing import Any
 
@@ -98,23 +97,15 @@ async def create_provider(req: dict):
     provider_url = (req.get("provider_url") or "").strip()
     if not provider_url:
         raise HTTPException(400, "provider_url is required")
-    now = time.time()
     provider_id = uuid.uuid4().hex[:12]
-    _agents._db.execute(
-        "INSERT INTO providers (id, name, preset, provider_url, provider_key, provider_model, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            provider_id,
-            name,
-            (req.get("preset") or "").strip(),
-            provider_url,
-            (req.get("provider_key") or "").strip(),
-            (req.get("provider_model") or "").strip(),
-            now,
-            now,
-        ),
+    _agents.create_provider(
+        provider_id,
+        name=name,
+        preset=(req.get("preset") or "").strip(),
+        provider_url=provider_url,
+        provider_key=(req.get("provider_key") or "").strip(),
+        provider_model=(req.get("provider_model") or "").strip(),
     )
-    _agents._db.commit()
     row = _agents._db.execute(
         "SELECT id, name, preset, provider_url, provider_key, provider_model, created_at, updated_at "
         "FROM providers WHERE id=?",
@@ -143,13 +134,7 @@ async def update_provider(provider_id: str, req: dict):
         updates[field] = (req[field] or "").strip()
     if not updates:
         raise HTTPException(400, "No fields to update")
-    updates["updated_at"] = time.time()
-    set_clause = ", ".join(f"{k}=?" for k in updates)
-    _agents._db.execute(
-        f"UPDATE providers SET {set_clause} WHERE id=?",
-        list(updates.values()) + [provider_id],
-    )
-    _agents._db.commit()
+    _agents.update_provider(provider_id, updates)
     row = _agents._db.execute(
         "SELECT id, name, preset, provider_url, provider_key, provider_model, created_at, updated_at "
         "FROM providers WHERE id=?",
@@ -161,9 +146,7 @@ async def update_provider(provider_id: str, req: dict):
 @router.delete("/providers/{provider_id}")
 async def delete_provider(provider_id: str):
     """Delete a global named provider."""
-    cursor = _agents._db.execute("DELETE FROM providers WHERE id=?", (provider_id,))
-    _agents._db.commit()
-    if cursor.rowcount == 0:
+    if not _agents.delete_provider(provider_id):
         raise HTTPException(404, f"Provider '{provider_id}' not found")
     return {"deleted": True, "id": provider_id}
 
