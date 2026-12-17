@@ -66,6 +66,9 @@ async def app(tmp_path, monkeypatch):
         send=session._on_appserver_notification, early=[], starts=0, fail=None, omit_id=False, stall=False,
     )
 
+    transport_failure = asyncio.get_running_loop().create_future()
+    client.fail_transport = transport_failure.set_exception
+
     async def request(method, params=None, *, timeout=600):
         if method != "turn/start":
             return await _FakeAppClient.request(client, method, params, timeout=timeout)
@@ -73,8 +76,8 @@ async def app(tmp_path, monkeypatch):
         state.starts += 1
         for notification in state.early:
             await state.send(*notification)
-        if state.stall:
-            await asyncio.Event().wait()
+        if state.stall or transport_failure.done():
+            await transport_failure
         if state.fail:
             raise state.fail
         return {"turn": {} if state.omit_id else {"id": turn_id}}

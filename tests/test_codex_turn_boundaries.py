@@ -181,6 +181,22 @@ async def test_shutdown_cannot_run_between_readiness_check_and_write(turn):
     assert turn.methods() == at_shutdown == ["thread/start", "turn/start"]
 
 
+@pytest.mark.parametrize("reply_after_overflow", [False, True])
+async def test_overflow_during_turn_request_refuses_late_ack(turn, reply_after_overflow):
+    await turn.begin()
+    turn.overflow()
+    if reply_after_overflow:
+        turn.reply(turn={"id": "current"})
+    # The reader must close the connection before any further RPC can start.
+    await asyncio.sleep(0)
+    assert turn.client.is_closed
+    result = await asyncio.wait_for(turn.task, 1)
+    assert result.failed and "overflow" in result.errors[0]
+    assert turn.methods() == ["thread/start", "turn/start"]
+    assert turn.delivery.result() is False
+    turn.confirm.assert_not_called()
+
+
 @pytest.mark.parametrize("blocked_drain", [False, True])
 async def test_overflow_after_start_reply_preserves_accepted_wake(turn, blocked_drain):
     await turn.begin(thread_only=True)
@@ -196,7 +212,6 @@ async def test_overflow_after_start_reply_preserves_accepted_wake(turn, blocked_
     turn.overflow()
     await _settle()
     assert closed == [True]
-    assert turn.task.done()
-    result = turn.task.result()
+    result = await asyncio.wait_for(turn.task, 1)
     assert result.failed and "overflow" in result.errors[0]
     turn.assert_accepted_once()
