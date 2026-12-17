@@ -708,6 +708,18 @@ class _DeadRuntimeError(RuntimeError):
     """A failed delivery observed endpoint/session absence."""
 
 
+class _AmbiguousSessionAbsenceError(RuntimeError):
+    """The control could prove neither presence nor absence."""
+
+
+class _ColdStartProbeError(RuntimeError):
+    """Startup stopped before acquiring a pane."""
+
+
+class _ColdStartProbeExhaustedError(_ColdStartProbeError):
+    """The final pre-launch probe still could not prove absence."""
+
+
 class _ContextLockDeferral(Exception):  # noqa: N818
     """Transient: context-lock file present at paste time.
 
@@ -913,7 +925,7 @@ class _TmuxControl:
             return True
         if await self._session_absence_is_verified(result):
             return False
-        raise RuntimeError(
+        raise _AmbiguousSessionAbsenceError(
             f"tmux has-session failed without verified absence: "
             f"rc={result.returncode} stdout={result.stdout.strip()!r} "
             f"stderr={result.stderr.strip()!r}"
@@ -4347,28 +4359,33 @@ class TmuxSession(TransportReplacementMixin):
 
     async def _probe_before_spawn(self) -> bool:
         """A restarting server can briefly return an empty session list."""
-        if self.state != SessionState.BOOTING:
-            return await self._tmux.has_session()
-
-        # Only retry the explicit ambiguity raised by has_session. A runner
-        # failure or a change of startup owner must stop this launch.
-        for delay in (1.0, 4.0):
-            try:
-                return await self._tmux.has_session()
-            except RuntimeError as exc:
-                if not str(exc).startswith("tmux has-session failed without verified absence:"):
-                    raise
-                self._check_startup_owner()
-                await _async_sleep(delay)
-                self._check_startup_owner()
-                if self.state != SessionState.BOOTING:
-                    raise
-
         try:
             return await self._tmux.has_session()
-        except Exception as exc:
-            _log(f"ERROR tmux[{self.agent_name}] cold-start probe failed: {exc}")
-            raise
+        except _AmbiguousSessionAbsenceError:
+            if self.state != SessionState.BOOTING:
+                raise
+
+        # Only the initial probe can identify a stale pane. A different
+        # launcher may acquire this name during either wait.
+        for delay in (1.0, 4.0):
+            self._check_startup_owner()
+            await _async_sleep(delay)
+            self._check_startup_owner()
+            if self.state != SessionState.BOOTING:
+                raise RuntimeError("tmux cold start interrupted during probe backoff")
+            try:
+                present = await self._tmux.has_session()
+            except _AmbiguousSessionAbsenceError as exc:
+                last_error = exc
+                continue
+            if present:
+                reason = "tmux session appeared during cold-start backoff"
+                _log(f"ERROR tmux[{self.agent_name}] {reason}")
+                raise _ColdStartProbeError(reason)
+            return False
+
+        _log(f"ERROR tmux[{self.agent_name}] cold-start probe failed: {last_error}")
+        raise _ColdStartProbeExhaustedError(str(last_error)) from last_error
 
     async def _spawn_tmux_repl(self) -> None:
         """Spawn the tmux session and the in-pane claude REPL, then start

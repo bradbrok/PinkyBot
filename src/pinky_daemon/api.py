@@ -2266,7 +2266,11 @@ def create_api(
 ) -> FastAPI:
     """Create the FastAPI application."""
     startup_started_at = time.monotonic()
-    from pinky_daemon.tmux_session import _WakeLaunchHistory
+    from pinky_daemon.tmux_session import (
+        _ColdStartProbeError,
+        _ColdStartProbeExhaustedError,
+        _WakeLaunchHistory,
+    )
 
     wake_launch_history = _WakeLaunchHistory()
     active_boot_mcp_gate = None
@@ -5462,6 +5466,20 @@ def create_api(
                     f"{agent_name}: {ae}"
                 )
             raise
+        except _ColdStartProbeError as exc:
+            # Fenced cleanup may run again later. This candidate never
+            # acquired the pane, even if the alert is interrupted.
+            ss._preserve_tmux_on_startup_cleanup = True
+            if isinstance(exc, _ColdStartProbeExhaustedError):
+                try:
+                    await _watchdog_alert(
+                        agent_name,
+                        f"{agent_name}/{label} failed to start. The tmux session state "
+                        "was still uncertain after three probes.",
+                    )
+                except Exception as alert_error:
+                    _log(f"streaming-start: tmux alert failed for {agent_name}: {alert_error}")
+            raise
         if _rebuild_enabled() and ss.state != TransportSessionState.CONNECTED:
             raise HTTPException(503, "Candidate did not connect")
         current = broker._streaming.get(agent_name, {}).get(label)
@@ -5611,7 +5629,10 @@ def create_api(
         try:
             async with asyncio.timeout(5):
                 await debt._quiesce_recovery_owner()
-                await debt.disconnect()
+                if getattr(debt, "_preserve_tmux_on_startup_cleanup", False) is True:
+                    await debt.disconnect(kill_tmux=False)
+                else:
+                    await debt.disconnect()
         finally:
             debt._replacement_cleanup_strict = prior_strict
         if _candidate_cleanup_debts.get(key) is debt:
