@@ -53,8 +53,9 @@ async def startup(boot, tmp_path, monkeypatch):
     monkeypatch.setenv("PINKY_MCP_READINESS_CAP_SEC", "0")
     monkeypatch.setenv("PINKY_LOG_ROTATION", "off")
     app = create_api(db_path=str(tmp_path / "test.db"), default_working_dir=str(tmp_path))
+    (tmp_path / "sample").mkdir()
     app.state.agents.register(
-        "sample", runtime="codex_cli", transport="tmux", working_dir=str(tmp_path),
+        "sample", runtime="codex_cli", transport="tmux", working_dir=str(tmp_path / "sample"),
     )
     app.state.agents.set_main_agent("sample")
     app.state.agents.set_owner_notification_destinations([{
@@ -240,6 +241,7 @@ async def test_interrupted_probe_preserves_peer(
     if fence:
         monkeypatch.setenv(fence, "1")
         # Different registry keys can still produce the same tmux target.
+        (tmp_path / "other").mkdir()
         app.state.agents.register(
             "codex-sample", runtime="claude_sdk", transport="tmux",
             working_dir=str(tmp_path / "other"),
