@@ -63,7 +63,7 @@ async def app(tmp_path, monkeypatch):
     session._terminalize_dead = AsyncMock()
     state = SimpleNamespace(
         session=session, client=client, logs=logs, events=events,
-        send=session._on_appserver_notification, early=[], starts=0, fail=None, omit_id=False,
+        send=session._on_appserver_notification, early=[], starts=0, fail=None, omit_id=False, stall=False,
     )
 
     async def request(method, params=None, *, timeout=600):
@@ -73,6 +73,8 @@ async def app(tmp_path, monkeypatch):
         state.starts += 1
         for notification in state.early:
             await state.send(*notification)
+        if state.stall:
+            await asyncio.Event().wait()
         if state.fail:
             raise state.fail
         return {"turn": {} if state.omit_id else {"id": turn_id}}
@@ -185,7 +187,9 @@ async def test_finished_turn_flood_does_not_fill_early_queue_with_missing_start_
     assert sum("stale" in s and "t0" in s for s in app.logs) == 1
 
 
-async def test_early_overflow_closes_transport_without_resubmitting(app, monkeypatch):
+@pytest.mark.parametrize("stall", [False, True])
+async def test_early_overflow_closes_transport_without_resubmitting(app, monkeypatch, stall):
+    app.stall = stall
     monkeypatch.setattr(codex_session, "APP_SERVER_EARLY_EVENT_LIMIT", 3, raising=False)
     app.early = [delta(None, "one"), delta("t0", "two"), item("t0", "three"), completed("t0")]
     result = await asyncio.wait_for(app.session._exec_codex_app_server("request"), 3)
