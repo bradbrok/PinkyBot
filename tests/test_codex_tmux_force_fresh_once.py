@@ -81,13 +81,14 @@ def _launch_session(tmp_path, monkeypatch):
     monkeypatch.setattr(tmux_session, "_POST_SPAWN_LIVENESS_DELAY_SEC", 0)
     ss = _codex_session(tmp_path, monkeypatch)
     alive = False
-    spawn_result = ss._tmux.new_session.return_value
+    dispatch = ss._tmux.new_session.side_effect
     kill_result = ss._tmux.kill_session.return_value
 
-    async def spawn(*_args, **_kwargs):
+    async def spawn(*args, **kwargs):
         nonlocal alive
+        result = await dispatch(*args, **kwargs)
         alive = True
-        return spawn_result
+        return result
 
     async def kill(*_args, **_kwargs):
         nonlocal alive
