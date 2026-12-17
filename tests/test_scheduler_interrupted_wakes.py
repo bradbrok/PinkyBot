@@ -429,9 +429,9 @@ async def test_stale_app_server_completion_cannot_finish_current_wake(
     from tests.test_codex_session import _FakeAppClient, _patch_ensure, _plain_session
 
     registry = wake_context_app.state.agents
-    ss = _plain_session(working_dir=str(tmp_path))
-    ss._use_app_server = True
     for completed_id in ("t0", "t1"):
+        ss = _plain_session(working_dir=str(tmp_path))
+        ss._use_app_server = True
         row = fire(registry, name=f"step-{completed_id}")
         owner = ScheduleWakeReceipt(registry, row.schedule_id, row.fired_at)
         notification = ("turn/completed", {
@@ -446,6 +446,12 @@ async def test_stale_app_server_completion_cannot_finish_current_wake(
         assert await asyncio.wait_for(receipt, 3)
         if not before_reply:
             await ss._on_appserver_notification(*notification)
+        if completed_id == "t0":
+            assert not ss._turn_done.done()
+            assert not task.done()
+            await ss._on_appserver_notification("turn/completed", {
+                "threadId": "thr-1", "turn": {"id": "t1", "status": "interrupted"},
+            })
         await asyncio.wait_for(task, 3)
         stored = registry.get_schedule_wake_by_fire(row.schedule_id, row.fired_at)
         assert (stored.turn_ended_at > 0) == (completed_id == "t1")
