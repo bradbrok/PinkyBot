@@ -179,9 +179,11 @@ def boot_run(tmp_path, monkeypatch):
         session._state_machine._state = SessionState.CONNECTED
 
         class AppClient:
-            async def request(self, method, params):
+            async def request(self, method, params, *, on_success=None):
                 if method == "turn/start":
                     run.submit("app-server-turn", params["input"][0]["text"])
+                    if on_success is not None:
+                        on_success()
                     session._turn_done.set_result(None)
                     return {}
                 return {"thread": {"id": "sample-thread"}}

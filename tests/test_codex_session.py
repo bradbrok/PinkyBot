@@ -1232,7 +1232,7 @@ class _FakeAppClient:
     async def initialize(self, **kw):
         return {}
 
-    async def request(self, method, params=None, *, timeout=600.0):
+    async def request(self, method, params=None, *, timeout=600.0, on_success=None):
         self.requests.append((method, params or {}))
         if method == "thread/start":
             for m, p in self._fire_on_start:
@@ -1243,6 +1243,8 @@ class _FakeAppClient:
         if method == "turn/start":
             for m, p in self._notifications:
                 await self._session._on_appserver_notification(m, p)
+            if on_success:
+                on_success()
             return {"turn": {"id": "t1", "status": "completed"}}
         return {}
 
@@ -2076,7 +2078,7 @@ class TestCodexAppServerTurn:
         fake = _FakeAppClient(s, [])
         original_request = fake.request
 
-        async def fail_turn_start(method, params=None, *, timeout=600.0):
+        async def fail_turn_start(method, params=None, *, timeout=600.0, on_success=None):
             if method == "turn/start":
                 raise RuntimeError("turn rejected before acceptance")
             return await original_request(method, params, timeout=timeout)
