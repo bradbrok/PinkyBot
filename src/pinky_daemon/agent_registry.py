@@ -1732,6 +1732,29 @@ class AgentRegistry:
                 self._record_model_roster_error(exc)
         self._fire_trace = ScheduleFireTrace(self._db_path, self._db, catalog=catalog)
 
+    @contextmanager
+    def _write_guard(self):
+        """Keep writes and failure cleanup together on the shared connection.
+
+        Callers retain their explicit commit points, including conditional and
+        batched commits. Nested writers share the transaction and must let
+        failures propagate to the outermost guard.
+        """
+        with self._rmw_lock:
+            try:
+                yield
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.rollback()
+                raise
+
+    def _execute_write(self, sql: str, parameters: tuple = ()):
+        """Run one standalone write and return its cursor only after commit."""
+        with self._write_guard():
+            cursor = self._db.execute(sql, parameters)
+            self._db.commit()
+            return cursor
+
     def _init_tables(self) -> None:
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS agents (
@@ -5630,7 +5653,7 @@ except Exception as exc:
         """Add a cron-based wake schedule for an agent."""
         _validate_schedule_cron(cron)
         now = time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             self._ensure_schedule_name_available(agent_name, name)
             cursor = self._db.execute(
                 """INSERT INTO agent_schedules (
@@ -5748,7 +5771,7 @@ except Exception as exc:
             if column in updates:
                 updates[column] = int(updates[column])
 
-        with self._rmw_lock:
+        with self._write_guard():
             current = self._db.execute(
                 "SELECT agent_name, enabled FROM agent_schedules WHERE id=?",
                 (schedule_id,),
@@ -5781,18 +5804,17 @@ except Exception as exc:
 
     def remove_schedule(self, schedule_id: int, *, agent_name: str | None = None) -> bool:
         """Remove an ID, optionally constrained to its path owner atomically."""
-        cursor = self._db.execute(
+        cursor = self._execute_write(
             "DELETE FROM agent_schedules WHERE id=? AND (? IS NULL OR agent_name=?)",
             (schedule_id, agent_name, agent_name),
         )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def toggle_schedule(
         self, schedule_id: int, enabled: bool, *, agent_name: str | None = None
     ) -> bool:
         """Enable/disable only the requested owner's schedule when scoped."""
-        with self._rmw_lock:
+        with self._write_guard():
             current = self._db.execute(
                 "SELECT agent_name, name FROM agent_schedules "
                 "WHERE id=? AND (? IS NULL OR agent_name=?)",
@@ -5823,16 +5845,15 @@ except Exception as exc:
         """Record a fire, optionally only if ``last_run`` is unchanged."""
         ts = timestamp or time.time()
         if expected_last_run is None:
-            cursor = self._db.execute(
+            cursor = self._execute_write(
                 "UPDATE agent_schedules SET last_run=? WHERE id=?",
                 (ts, schedule_id),
             )
         else:
-            cursor = self._db.execute(
+            cursor = self._execute_write(
                 "UPDATE agent_schedules SET last_run=? WHERE id=? AND last_run=?",
                 (ts, schedule_id, expected_last_run),
             )
-        self._db.commit()
         return cursor.rowcount > 0
 
     def update_schedule_last_delivered(
@@ -5847,14 +5868,13 @@ except Exception as exc:
         only receipted ones.
         """
         ts = timestamp or time.time()
-        self._db.execute(
+        self._execute_write(
             """UPDATE agent_schedules
                SET last_delivered=?,
                    last_accepted_fired_at=MAX(last_accepted_fired_at, ?)
                WHERE id=?""",
             (ts, max(0.0, accepted_fired_at), schedule_id),
         )
-        self._db.commit()
 
     def record_recurring_schedule_stale_drop(
         self,
@@ -5880,7 +5900,7 @@ except Exception as exc:
             raise ValueError("dropped_at must be positive")
         bounded_name = str(schedule_name or "")[:256]
         bounded_age = max(0.0, float(row_age_s))
-        with self._rmw_lock:
+        with self._write_guard():
             self._db.execute(
                 """INSERT INTO recurring_schedule_stale_drops (
                        schedule_id, agent_name, schedule_name, drop_count,
@@ -5970,7 +5990,7 @@ except Exception as exc:
         if not notices:
             return 0
         cleared = 0
-        with self._rmw_lock:
+        with self._write_guard():
             for notice in notices:
                 if notice.agent_name != agent_name:
                     continue
@@ -6004,7 +6024,7 @@ except Exception as exc:
         if timestamp <= 0:
             raise ValueError("timestamp must be a positive exact-fire timestamp")
         created_at = time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """UPDATE agent_schedules SET last_run=?
                    WHERE id=? AND last_run=?""",
@@ -6063,7 +6083,7 @@ except Exception as exc:
         if fired_at <= 0:
             raise ValueError("fired_at must be a positive exact-fire timestamp")
         created_at = time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """INSERT OR IGNORE INTO pending_schedule_wakes (
                        schedule_id, agent_name, schedule_name, prompt,
@@ -6096,7 +6116,7 @@ except Exception as exc:
         A second submission cannot claim the same exact fire, including after
         restart. A crash after this commit can lose work, but cannot duplicate it.
         """
-        with self._rmw_lock:
+        with self._write_guard():
             result = self._db.execute(
                 """UPDATE pending_schedule_wakes SET pasted_at=?, pasted_session_id=?, pasted_prompt=?
                    WHERE schedule_id=? AND fired_at=? AND pasted_at=0
@@ -6281,7 +6301,7 @@ except Exception as exc:
         A retained accepted receipt always wins over a cancelled/stale Future.
         """
         timestamp = time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             row = self._select_schedule_wake_by_fire(schedule_id, fired_at)
             if row is None:
                 return None, False
@@ -6310,7 +6330,7 @@ except Exception as exc:
         self, pending_id: int
     ) -> int | None:
         """Persist one delivery attempt and return its new count."""
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """UPDATE pending_schedule_wakes
                    SET attempts=attempts + 1
@@ -6341,7 +6361,7 @@ except Exception as exc:
         recoverable marker and a terminal marker simultaneously.
         """
         timestamp = parked_at or time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """UPDATE pending_schedule_wakes
                    SET parked_at=?,
@@ -6372,7 +6392,7 @@ except Exception as exc:
         bound for a row that never becomes deliverable again.
         """
         timestamp = drain_parked_at or time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """UPDATE pending_schedule_wakes
                    SET drain_parked_at=?,
@@ -6402,7 +6422,7 @@ except Exception as exc:
         text — any case, any content — can dodge it.
         """
         timestamp = time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             released = self._release_drain_parked_locked(
                 agent_name, timestamp
             )
@@ -6474,7 +6494,7 @@ except Exception as exc:
         A later positive receipt remains authoritative and clears this marker.
         """
         timestamp = abandoned_at or time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """UPDATE pending_schedule_wakes
                    SET abandoned_at=?,
@@ -6503,7 +6523,7 @@ except Exception as exc:
             "recurrence collapsed into newer pending fire "
             f"fired_at={superseded_by_fired_at}"
         )
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """UPDATE pending_schedule_wakes
                    SET parked_at=?,
@@ -6523,7 +6543,7 @@ except Exception as exc:
     ) -> bool:
         """Atomically retain a positive receipt and retire it from replay."""
         timestamp = delivered_at or time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             row = self._db.execute(
                 """SELECT schedule_id, accepted_at, fired_at, agent_name
                    FROM pending_schedule_wakes WHERE id=?""",
@@ -6578,7 +6598,7 @@ except Exception as exc:
     ) -> bool:
         """Only the first acceptance can opt a fire into turn tracking."""
         timestamp = delivered_at or time.time()
-        with self._rmw_lock:
+        with self._write_guard():
             row = self._db.execute(
                 """SELECT id, accepted_at, agent_name
                    FROM pending_schedule_wakes
@@ -6636,17 +6656,13 @@ except Exception as exc:
         self, schedule_id: int, fired_at: float, *, ended_at: float
     ) -> None:
         """Close only this tracked receipt, without changing any delivery state."""
-        with self._rmw_lock:
-            try:
-                self._db.execute(
-                    """UPDATE pending_schedule_wakes SET turn_ended_at=?
-                       WHERE schedule_id=? AND fired_at=? AND accepted_at>0 AND turn_ended_at=0""",
-                    (ended_at, schedule_id, fired_at),
-                )
-                self._db.commit()
-            except BaseException:
-                self._db.rollback()
-                raise
+        with self._write_guard():
+            self._db.execute(
+                """UPDATE pending_schedule_wakes SET turn_ended_at=?
+                   WHERE schedule_id=? AND fired_at=? AND accepted_at>0 AND turn_ended_at=0""",
+                (ended_at, schedule_id, fired_at),
+            )
+            self._db.commit()
 
     def discard_pending_schedule_wake(
         self,
@@ -6681,7 +6697,7 @@ except Exception as exc:
         if agent_name is not None:
             sql += " AND agent_name=?"
             params.append(agent_name)
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(sql, params)
             self._db.commit()
             return cursor.rowcount > 0
@@ -6698,7 +6714,7 @@ except Exception as exc:
         recoverable debt and equally must not be erased by a stale replay
         object or a second writer.
         """
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 """DELETE FROM pending_schedule_wakes
                    WHERE id=? AND accepted_at=0 AND parked_at=0
@@ -6777,11 +6793,12 @@ except Exception as exc:
             metric_field: str,
         ) -> None:
             while True:
-                rows = self._db.execute(
-                    sql,
-                    (*params, int(batch_size)),
-                ).fetchall()
-                self._db.commit()
+                with self._write_guard():
+                    rows = self._db.execute(
+                        sql,
+                        (*params, int(batch_size)),
+                    ).fetchall()
+                    self._db.commit()
                 if metric_field == "abandoned":
                     for row in rows:
                         trace_event(self, "abandon", fire_id=row[1], schedule_id=row[2],
@@ -7024,7 +7041,6 @@ except Exception as exc:
                 failed_phase = "retained_active"
                 _refresh_retained_active()
             except Exception:
-                self._db.rollback()
                 try:
                     _refresh_retained_active()
                 except Exception:
@@ -8029,7 +8045,7 @@ except Exception as exc:
         # the send path; serialize both through the same lock every other
         # writer on this shared connection uses, so an interleaved commit can't
         # flush a half-formed statement from another thread.
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 "INSERT INTO delivered_turn (agent_name, idem_key, source, delivered_at) "
                 "VALUES (?, ?, ?, ?) "
@@ -8075,7 +8091,7 @@ except Exception as exc:
         bounding table growth. Returns the number of rows removed.
         """
         cutoff = (time.time() if now is None else now) - retention_sec
-        with self._rmw_lock:
+        with self._write_guard():
             cursor = self._db.execute(
                 "DELETE FROM delivered_turn WHERE delivered_at < ?",
                 (cutoff,),
