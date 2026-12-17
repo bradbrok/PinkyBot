@@ -1011,6 +1011,7 @@ class _TmuxControl:
         inherit: str = "all",
         granted: tuple[str, ...] = (),
         codex_headers: bool = False,
+        before_dispatch: Callable[[], None] | None = None,
     ) -> TmuxCommandResult:
         """Spawn using isolated Python to consume private JSON before shell exec."""
         if self.cleanup_only:
@@ -1085,6 +1086,10 @@ class _TmuxControl:
             args.append(command)
             if self._runner is not runner:
                 raise RuntimeError("launch execution namespace changed")
+            # Keep the handoff synchronous with dispatch. Verification and
+            # staging can suspend without ever sending new-session.
+            if before_dispatch is not None:
+                before_dispatch()
             result = await self._run(*args)
             if result.ok:
                 result.launch_env = receipt
@@ -4573,6 +4578,10 @@ class TmuxSession(TransportReplacementMixin):
 
         launch_env = None
 
+        def _before_dispatch() -> None:
+            # Even a cancelled dispatch may have created a child.
+            self._preserve_tmux_on_startup_cleanup = False
+
         async def _spawn():
             nonlocal launch_env
             # Container is up (started above, outside this umbrella): seed its
@@ -4606,11 +4615,11 @@ class TmuxSession(TransportReplacementMixin):
             options = launch_policy.spawn_options(env)
             if self._scrub_codex_headers or self._uses_claude_host_payload(launch_policy):
                 options["codex_headers"] = True
+            if self._preserve_tmux_on_startup_cleanup:
+                options["before_dispatch"] = _before_dispatch
             # Stamp before process creation so even an immediate current-
             # session hook POST is correctly considered fresh.
             session_started_at = time.time()
-            # From this point even a cancelled command may have created a child.
-            self._preserve_tmux_on_startup_cleanup = False
             result = await self._tmux.new_session(
                 cwd=cwd, command=claude_cmd, env=env, **options,
             )
