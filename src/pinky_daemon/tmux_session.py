@@ -2546,6 +2546,7 @@ class TmuxSession(TransportReplacementMixin):
         # name preserves cwd → ``claude --continue`` resumes via that cwd's
         # most-recent transcript automatically.
         self._session_name = self._build_session_name()
+        self._preserve_tmux_on_startup_cleanup = False
 
         # Tmux subprocess control. Injectable for tests (mock the whole
         # ``_TmuxControl`` rather than monkeypatching subprocess primitives).
@@ -4273,6 +4274,10 @@ class TmuxSession(TransportReplacementMixin):
         that the caller must attach to the original exception.
         """
 
+        # The spawn timeout also covers preparation before new-session.
+        if self._preserve_tmux_on_startup_cleanup:
+            return None
+
         debt_path: Path | None = None
         debt_persist_error: Exception | None = None
         try:
@@ -4359,6 +4364,9 @@ class TmuxSession(TransportReplacementMixin):
 
     async def _probe_before_spawn(self) -> bool:
         """A restarting server can briefly return an empty session list."""
+        # Another launcher can acquire the name while we wait. Mark the
+        # attempt before any probe can time out or lose startup ownership.
+        self._preserve_tmux_on_startup_cleanup = self.state == SessionState.BOOTING
         try:
             return await self._tmux.has_session()
         except _AmbiguousSessionAbsenceError:
@@ -4595,17 +4603,16 @@ class TmuxSession(TransportReplacementMixin):
                     )
                 else:
                     self._tailer.set_discovery_floor(0.0)
+            options = launch_policy.spawn_options(env)
+            if self._scrub_codex_headers or self._uses_claude_host_payload(launch_policy):
+                options["codex_headers"] = True
             # Stamp before process creation so even an immediate current-
             # session hook POST is correctly considered fresh.
             session_started_at = time.time()
+            # From this point even a cancelled command may have created a child.
+            self._preserve_tmux_on_startup_cleanup = False
             result = await self._tmux.new_session(
-                cwd=cwd,
-                command=claude_cmd,
-                env=env,
-                **launch_policy.spawn_options(env),
-                **({"codex_headers": True} if (
-                    self._scrub_codex_headers or self._uses_claude_host_payload(launch_policy)
-                ) else {}),
+                cwd=cwd, command=claude_cmd, env=env, **options,
             )
             launch_env = result.launch_env
             if not result.ok:

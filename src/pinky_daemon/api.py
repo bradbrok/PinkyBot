@@ -609,6 +609,13 @@ async def _coldstart_gate(agent_name: str, label: str):
             await asyncio.sleep(COLDSTART_SETTLE_SEC)
 
 
+async def _disconnect_failed_startup(ss):
+    if getattr(ss, "_preserve_tmux_on_startup_cleanup", False) is True:
+        await ss.disconnect(kill_tmux=False)
+    else:
+        await ss.disconnect()
+
+
 async def _bounded_cold_start_connect(
     ss,
     *,
@@ -648,9 +655,9 @@ async def _bounded_cold_start_connect(
             try:
                 if bounded_recovery:
                     async with asyncio.timeout(5):
-                        await ss.disconnect()
+                        await _disconnect_failed_startup(ss)
                 else:
-                    await ss.disconnect()
+                    await _disconnect_failed_startup(ss)
             except Exception as de:  # best-effort cleanup; never mask the timeout
                 _log(
                     f"streaming-start: post-timeout disconnect failed for "
@@ -2266,11 +2273,7 @@ def create_api(
 ) -> FastAPI:
     """Create the FastAPI application."""
     startup_started_at = time.monotonic()
-    from pinky_daemon.tmux_session import (
-        _ColdStartProbeError,
-        _ColdStartProbeExhaustedError,
-        _WakeLaunchHistory,
-    )
+    from pinky_daemon.tmux_session import _ColdStartProbeExhaustedError, _WakeLaunchHistory
 
     wake_launch_history = _WakeLaunchHistory()
     active_boot_mcp_gate = None
@@ -5352,19 +5355,22 @@ def create_api(
             try:
                 return await _connect_prepared_session_unchecked(ss)
             except BaseException:
-                # Publish ownership of uncertainty BEFORE cleanup can suspend.
                 key = (name, label)
                 if _resume_owners.get(key) is ss:
                     _resume_owners.pop(key, None)
                     _resume_epochs[key] = object()
                 if broker._streaming.get(name, {}).get(label) is ss:
                     broker.unregister_streaming(name, label=label)
-                _candidate_cleanup_debts[key] = ss
                 try:
-                    await _settle_startup_debt(name, label)
+                    if getattr(ss, "_preserve_tmux_on_startup_cleanup", False) is True:
+                        # Retire the candidate without claiming another launcher's pane.
+                        await _cleanup_startup_candidate(ss)
+                    else:
+                        # Publish possible child ownership before cleanup can suspend.
+                        _candidate_cleanup_debts[key] = ss
+                        await _settle_startup_debt(name, label)
                 except BaseException:
-                    # Preserve the initiating exception/cancellation. The debt
-                    # remains visible to all subsequent startup callers.
+                    # Preserve the initiating exception and any outstanding child debt.
                     pass
                 raise
             finally:
@@ -5466,19 +5472,15 @@ def create_api(
                     f"{agent_name}: {ae}"
                 )
             raise
-        except _ColdStartProbeError as exc:
-            # Fenced cleanup may run again later. This candidate never
-            # acquired the pane, even if the alert is interrupted.
-            ss._preserve_tmux_on_startup_cleanup = True
-            if isinstance(exc, _ColdStartProbeExhaustedError):
-                try:
-                    await _watchdog_alert(
-                        agent_name,
-                        f"{agent_name}/{label} failed to start. The tmux session state "
-                        "was still uncertain after three probes.",
-                    )
-                except Exception as alert_error:
-                    _log(f"streaming-start: tmux alert failed for {agent_name}: {alert_error}")
+        except _ColdStartProbeExhaustedError:
+            try:
+                await _watchdog_alert(
+                    agent_name,
+                    f"{agent_name}/{label} failed to start. The tmux session state "
+                    "was still uncertain after three probes.",
+                )
+            except Exception as alert_error:
+                _log(f"streaming-start: tmux alert failed for {agent_name}: {alert_error}")
             raise
         if _rebuild_enabled() and ss.state != TransportSessionState.CONNECTED:
             raise HTTPException(503, "Candidate did not connect")
@@ -5615,6 +5617,17 @@ def create_api(
         async with _lifecycle(name), _label_scope(name, label):
             yield
 
+    async def _cleanup_startup_candidate(ss):
+        prior_strict = getattr(ss, "_replacement_cleanup_strict", False)
+        ss._replacement_cleanup_strict = True
+        ss._recovery_retired = True
+        try:
+            async with asyncio.timeout(5):
+                await ss._quiesce_recovery_owner()
+                await _disconnect_failed_startup(ss)
+        finally:
+            ss._replacement_cleanup_strict = prior_strict
+
     async def _settle_startup_debt(name, label):
         key = (name, label)
         debt = _candidate_cleanup_debts.get(key)
@@ -5623,18 +5636,7 @@ def create_api(
         current = broker._streaming.get(name, {}).get(label)
         if current is not None and current is not debt:
             raise HTTPException(409, "Cleanup owner superseded; startup refused")
-        prior_strict = getattr(debt, "_replacement_cleanup_strict", False)
-        debt._replacement_cleanup_strict = True
-        debt._recovery_retired = True
-        try:
-            async with asyncio.timeout(5):
-                await debt._quiesce_recovery_owner()
-                if getattr(debt, "_preserve_tmux_on_startup_cleanup", False) is True:
-                    await debt.disconnect(kill_tmux=False)
-                else:
-                    await debt.disconnect()
-        finally:
-            debt._replacement_cleanup_strict = prior_strict
+        await _cleanup_startup_candidate(debt)
         if _candidate_cleanup_debts.get(key) is debt:
             _candidate_cleanup_debts.pop(key)
 
