@@ -126,3 +126,47 @@ async def test_watchdog_skips_unbound_destination_before_sibling_delivery(alerts
     ])
     assert await state.watchdog._alert_fn("sample", "incident") is True
     _assert_delivered(calls, logs, "watchdog", "incident")
+
+
+async def test_scheduler_skips_unbound_admin_without_fallback(alerts, monkeypatch):
+    state, calls, logs = alerts
+    state.agents.remove_token("alerts", "slack")
+    state.agents.remove_token("sample", "slack")
+    send = AsyncMock(wraps=state.broker.send_callback)
+    monkeypatch.setattr(state.broker, "_send_callback", send)
+
+    assert await state.scheduler._owner_notify_callback("admin", "permission sweep") is False
+    send.assert_not_called()
+    assert not calls
+    assert not any("OWNER_NOTIFY_ROUTE_FALLBACK" in line for line in logs)
+    assert any("OWNER_NOTIFY_TERMINAL_FAILURE for scheduler alert agent 'admin'" in line
+               for line in logs)
+
+
+@pytest.mark.parametrize("kind", ["scheduler", "watchdog"])
+@pytest.mark.parametrize("binding", ["account_id", "team_id", "workspace_id"])
+@pytest.mark.parametrize("use_ref", [False, True], ids=["inline", "reference"])
+async def test_alert_keeps_preferred_sender_accepted_by_broker(alerts, kind, binding, use_ref):
+    state, calls, logs = alerts
+    settings = {binding: " workspace "}
+    if use_ref:
+        ref = state.agents.create_bot_token("preferred", "slack", "fixture-sample")
+        state.agents.set_token("sample", "slack", "", token_ref=ref["id"], settings=settings)
+    else:
+        state.agents.set_token("sample", "slack", "fixture-sample", settings=settings)
+    destination = dict(OWNER)
+    destination[binding] = destination.pop("account_id")
+    route, = state.agents.set_owner_notification_destinations([destination])
+
+    result = await state.broker.send_callback(
+        "sample", route["platform"], route["conversation_id"], "control",
+        account_id=route["account_id"],
+    )
+    assert result["sent"] is True
+    _assert_delivered(calls, logs, kind, "control", "sample")
+    calls.clear()
+
+    notify = (state.watchdog._alert_fn if kind == "watchdog"
+              else state.scheduler._owner_notify_callback)
+    assert await notify("sample", "incident") is True
+    _assert_delivered(calls, logs, kind, "incident", "sample")

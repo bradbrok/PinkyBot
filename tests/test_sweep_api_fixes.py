@@ -137,7 +137,10 @@ class TestColdStartTimeoutAlert:
             sent.append((agent_name, platform, chat_id, content, account_id))
             return {"sent": True}
 
+        # The startup permission sweep can use slow-agent as admin's fallback
+        # sender. Keep its independent alert out of the timeout recorder.
         with tempfile.TemporaryDirectory() as tmpdir, \
+                patch("pinky_daemon.db_security.PermissionSweep.notify_owner"), \
                 patch.object(ss_mod.StreamingSession, "connect", new=hang_connect), \
                 patch.object(api_mod, "COLD_START_CONNECT_TIMEOUT_SEC", 0.05):
             db_path = os.path.join(tmpdir, "test.db")
