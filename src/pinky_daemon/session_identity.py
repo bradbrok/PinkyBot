@@ -1,6 +1,7 @@
 """Session identifiers and ownership evidence for filtering existing scopes."""
 
 import logging
+import unicodedata
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from threading import Lock
@@ -23,6 +24,11 @@ def _warn_collision(session_id: str, owners: Collection[str]) -> None:
 def is_main_session_label(label: str) -> bool:
     """Labels are exact registry keys. Only an absent assignment defaults to main."""
     return label == MAIN_SESSION_LABEL
+
+
+def valid_channel_session_label(label: str) -> bool:
+    """Preserve exact SDK keys, including symbols unknown to this Unicode version."""
+    return bool(label.strip()) and not any(unicodedata.category(ch) == "Cc" for ch in label)
 
 
 def unsupported_tmux_label(agent, label: str, retained: Iterable[object] = ()) -> bool:

@@ -257,6 +257,7 @@ from pinky_daemon.session_identity import (
     session_key_for_agent,
     session_ownership,
     unsupported_tmux_label,
+    valid_channel_session_label,
 )
 from pinky_daemon.session_store import SessionEventStore, SessionStore
 from pinky_daemon.session_watchdog import (
@@ -12389,8 +12390,8 @@ npm run build</pre>
         if session_label is None:
             session_label = "main"
         _check_session_label(name, session_label, agent=agent)
-        if not session_label.strip() or not session_label.isprintable():
-            raise HTTPException(400, "Session label must be nonempty and printable")
+        if not valid_channel_session_label(session_label):
+            raise HTTPException(400, "Session label cannot be blank or contain control characters")
         agents.set_channel_session(name, chat_id, session_label)
         return {"updated": True, "chat_id": chat_id, "session_label": session_label}
 
