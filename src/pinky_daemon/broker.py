@@ -646,18 +646,42 @@ class MessageBroker:
         """Send a message if the outbound callback is configured."""
         if self._send_callback:
             await self._send_callback(agent_name, platform, chat_id, content)
-            if self._activity:
-                try:
-                    preview = (content or "")[:80]
-                    if len(content or "") > 80:
-                        preview += "..."
-                    self._activity.log(
-                        agent_name, "message_sent",
-                        f"{agent_name} sent a message on {platform}",
-                        description=preview,
-                    )
-                except Exception:
-                    pass
+            self._record_message_sent(agent_name, platform, content)
+
+    async def _send_slack_route_error(self, message: BrokerMessage, content: str) -> None:
+        """Reply inside an admitted thread and record only confirmed deliveries."""
+        agent, channel = message.agent_name, message.chat_id
+        thread = message.metadata.get("thread_ts") or message.reply_to
+        if not thread and channel in self._registry.get_slack_mention_only(agent):
+            thread = message.message_id
+        try:
+            result = None
+            if self._send_callback:
+                options = {"reply_to": thread} if thread else {}
+                result = await self._send_callback(agent, "slack", channel, content, **options)
+        except Exception as exc:
+            _log(f"broker: Slack routing notice failed for {agent}: {type(exc).__name__}")
+            return
+        if isinstance(result, dict) and result.get("deduped") is True:
+            _log(f"broker: Slack routing notice deduped for {agent}")
+        elif isinstance(result, dict) and result.get("sent") is True:
+            self._record_message_sent(agent, "slack", content)
+        else:
+            _log(f"broker: Slack routing notice failed for {agent}: delivery unconfirmed")
+
+    def _record_message_sent(self, agent_name: str, platform: str, content: str) -> None:
+        if self._activity:
+            try:
+                preview = (content or "")[:80]
+                if len(content or "") > 80:
+                    preview += "..."
+                self._activity.log(
+                    agent_name, "message_sent",
+                    f"{agent_name} sent a message on {platform}",
+                    description=preview,
+                )
+            except Exception:
+                pass
 
     async def _add_reaction(
         self,
@@ -1805,7 +1829,10 @@ class MessageBroker:
         # 2. Approved — route via streaming session. Only live traffic gets
         # a user notice. Replay and pre-authorized callers need a failed handoff.
         if error := self.streaming_route_error(agent_name, message.chat_id):
-            await self._send_message(agent_name, message.platform, message.chat_id, error)
+            if message.platform == "slack":
+                await self._send_slack_route_error(message, error)
+            else:
+                await self._send_message(agent_name, message.platform, message.chat_id, error)
             return
         await self._route_streaming(agent_name, message)
 
@@ -2108,12 +2135,8 @@ class MessageBroker:
         if is_main_session_label(label):
             return label
 
-        # A transport edit can leave the old tmux main serving this agent.
-        from pinky_daemon.tmux_session import TmuxSession
-
-        main = self.get_streaming_session(agent_name)
-        if isinstance(main, TmuxSession) or unsupported_tmux_label(
-            self._registry.get(agent_name), label,
+        if unsupported_tmux_label(
+            self._registry.get(agent_name), label, self._streaming.get(agent_name, {}).values(),
         ):
             if report:
                 log_tmux_label(agent_name, label, "refuse")
@@ -2136,6 +2159,10 @@ class MessageBroker:
             label = self._mapped_label(agent_name, chat_id, report=False)
             if label is None:
                 return None
+        elif not is_main_session_label(label) and unsupported_tmux_label(
+            self._registry.get(agent_name), label, self._streaming.get(agent_name, {}).values(),
+        ):
+            return None
         sessions = self._streaming.get(agent_name, {})
         return sessions.get(label, sessions.get("main"))
 

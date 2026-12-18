@@ -25,10 +25,18 @@ def is_main_session_label(label: str) -> bool:
     return label == MAIN_SESSION_LABEL
 
 
-def unsupported_tmux_label(agent, label: str) -> bool:
-    """Both tmux runtimes have one pane per agent."""
-    transport = (getattr(agent, "transport", "") or "").strip()
-    return transport == "tmux" and not is_main_session_label(label)
+def unsupported_tmux_label(agent, label: str, retained: Iterable[object] = ()) -> bool:
+    """A transport edit does not retire existing panes, even while asleep."""
+    if is_main_session_label(label):
+        return False
+    if (getattr(agent, "transport", "") or "").strip() == "tmux":
+        return True
+
+    # CodexTmuxSession is a TmuxSession too. Keep the import local to avoid
+    # importing the transport while loading the session identity helpers.
+    from pinky_daemon.tmux_session import TmuxSession
+
+    return any(isinstance(session, TmuxSession) for session in retained)
 
 
 def session_id_for_agent(agent_name: str, label: str = MAIN_SESSION_LABEL) -> str:
