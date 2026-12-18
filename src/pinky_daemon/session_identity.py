@@ -1,9 +1,12 @@
 """Session identifiers and ownership evidence for filtering existing scopes."""
 
 import logging
+import unicodedata
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from threading import Lock
+
+MAIN_SESSION_LABEL = "main"
 
 _LOGGER = logging.getLogger(__name__)
 _COLLISIONS_WARNED: set[str] = set()
@@ -18,7 +21,31 @@ def _warn_collision(session_id: str, owners: Collection[str]) -> None:
     _LOGGER.warning("Session ownership collision: id=%r agents=%s", session_id, ",".join(sorted(owners)))
 
 
-def session_id_for_agent(agent_name: str, label: str = "main") -> str:
+def is_main_session_label(label: str) -> bool:
+    """Labels are exact registry keys. Only an absent assignment defaults to main."""
+    return label == MAIN_SESSION_LABEL
+
+
+def valid_channel_session_label(label: str) -> bool:
+    """Preserve exact SDK keys, including symbols unknown to this Unicode version."""
+    return bool(label.strip()) and not any(unicodedata.category(ch) == "Cc" for ch in label)
+
+
+def unsupported_tmux_label(agent, label: str, retained: Iterable[object] = ()) -> bool:
+    """A transport edit does not retire existing panes, even while asleep."""
+    if is_main_session_label(label):
+        return False
+    if (getattr(agent, "transport", "") or "").strip() == "tmux":
+        return True
+
+    # CodexTmuxSession is a TmuxSession too. Keep the import local to avoid
+    # importing the transport while loading the session identity helpers.
+    from pinky_daemon.tmux_session import TmuxSession
+
+    return any(isinstance(session, TmuxSession) for session in retained)
+
+
+def session_id_for_agent(agent_name: str, label: str = MAIN_SESSION_LABEL) -> str:
     """Keep the established external identifier format."""
     return f"{agent_name}-{label}"
 

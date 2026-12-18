@@ -178,11 +178,11 @@ async def test_staging_race_preserves_registered_peer(managed, monkeypatch, fenc
             peer = await broker._ensure_session_callback("codex-sample")
             assert candidate._config.working_dir != peer._config.working_dir
         else:
-            create = next(
-                route.endpoint for route in app.routes
-                if route.path == "/agents/{name}/streaming-sessions" and "POST" in route.methods
+            # Launch a competing owner independently of the label lock.
+            await closure_value(app, "_start_streaming_session")(
+                "sample", label="main",
+                resume_id=app.state.agents.get_streaming_session_id("sample", label="main"),
             )
-            await create(name="sample")
             peer = broker._streaming["sample"]["main"]
         assert candidate is not peer and candidate._session_name == peer._session_name
         before = pane(peer)

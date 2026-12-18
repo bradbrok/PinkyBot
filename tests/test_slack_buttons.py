@@ -435,6 +435,27 @@ def _gateway_incoming(gateway, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("label", ["notes", ""])
+async def test_unsupported_tap_refused_before_claim(gateway, monkeypatch, label, capsys):
+    state = _gateway_incoming(gateway, monkeypatch)
+    gateway.agents.register("sample", transport="tmux")
+    gateway.agents.set_channel_session("sample", "CCHANNEL", label)
+    claim = Mock(wraps=state.broker.claim_button_card)
+    monkeypatch.setattr(state.broker, "claim_button_card", claim)
+    capsys.readouterr()
+    await _tap(state)
+    claim.assert_not_called()
+    state.session.send.assert_not_awaited()
+    state.adapter.update_message.assert_not_called()
+    state.adapter.respond_via_url.assert_called_once_with(URL, {
+        "response_type": "ephemeral", "replace_original": False,
+        "text": "[delivery error] This chat is routed to a session this agent can't run. "
+                "Ask the owner to change the chat's routing.",
+    })
+    log = capsys.readouterr().err
+    assert log.count("tmux label: ") == 1 and DATA not in log and "selected" not in log
+
+
 @pytest.mark.asyncio
 async def test_tap_reaches_signed_text_and_threads_under_its_card(gateway, outbound, monkeypatch):
     gateway.broker.remember_outbound_message_context(
