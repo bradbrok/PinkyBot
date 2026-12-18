@@ -5453,18 +5453,20 @@ def create_api(
                     ),
                     metadata={"label": label, "resume_id": resume_id or ""},
                 )
-                owner = agents.get_owner_profile()
-                owner_chat = owner.get("chat_id", "") if owner else ""
-                if owner_chat:
-                    await broker.send_callback(
-                        agent_name=agent_name,
-                        platform="telegram",
-                        chat_id=str(owner_chat),
-                        content=(
-                            f"WARNING: {agent_name} cold-start connect timed out after "
-                            f"{COLD_START_CONNECT_TIMEOUT_SEC:.0f}s ({label}) -- "
-                            f"session not started."
-                        ),
+            except Exception as exc:
+                _log(f"streaming-start: failed to record timeout for {agent_name}/{label}: {exc}")
+            try:
+                if agents.get_owner_notification_destinations():
+                    await _watchdog_alert(
+                        agent_name,
+                        f"WARNING: {agent_name} cold-start connect timed out after "
+                        f"{COLD_START_CONNECT_TIMEOUT_SEC:.0f}s ({label}) -- "
+                        "session not started.",
+                    )
+                else:
+                    _log(
+                        f"streaming-start: cold-start timeout alert for {agent_name}/{label} "
+                        "not sent because no owner notification destination is configured"
                     )
             except Exception as ae:
                 _log(
