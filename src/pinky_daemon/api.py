@@ -15412,7 +15412,16 @@ npm run build</pre>
             return False
 
         last_error = "no configured destination accepted the alert"
+        attempted_routes: set[tuple[str, str, str]] = set()
         for destination in destinations:
+            # The registry normalizes account aliases on read. A lost reply
+            # can release the broker reservation even if the POST reached Slack.
+            route = (
+                destination["platform"], destination["account_id"], destination["conversation_id"],
+            )
+            if route in attempted_routes:
+                continue
+            attempted_routes.add(route)
             try:
                 sender_name = _owner_alert_sender(agent_name, destination, kind="watchdog")
                 if not sender_name:
