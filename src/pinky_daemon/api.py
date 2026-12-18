@@ -5456,12 +5456,21 @@ def create_api(
             except Exception as exc:
                 _log(f"streaming-start: failed to record timeout for {agent_name}/{label}: {exc}")
             try:
-                if agents.get_owner_notification_destinations():
+                peer = broker.get_streaming_session(agent_name, label)
+                if (
+                    peer is not None
+                    and peer is not ss
+                    and peer.state == TransportSessionState.CONNECTED
+                ):
+                    _log(
+                        f"streaming-start: cold-start timeout alert for {agent_name}/{label} "
+                        "not sent because the label is served by a live session"
+                    )
+                elif agents.get_owner_notification_destinations():
                     await _watchdog_alert(
                         agent_name,
-                        f"WARNING: {agent_name} cold-start connect timed out after "
-                        f"{COLD_START_CONNECT_TIMEOUT_SEC:.0f}s ({label}) -- "
-                        "session not started.",
+                        f"WARNING: {agent_name}/{label} cold-start connect timed out. "
+                        "Session not started.",
                     )
                 else:
                     _log(

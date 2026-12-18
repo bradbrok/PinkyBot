@@ -1,5 +1,6 @@
 """Cold-start timeout alerts use the configured watchdog destination."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,14 +27,14 @@ def startup(lifecycle_harness, monkeypatch, tmp_path):
     return h, send
 
 
-async def _time_out(h):
+async def _time_out(h, *, peer=None):
     timeout = TimeoutError("SDK connect timed out")
     h.control.start_error = timeout
     broker = h.app.state.broker
     with pytest.raises(TimeoutError) as caught:
         await broker._ensure_session_callback("sample", label="notes")
     assert caught.value is timeout
-    assert broker.get_streaming_session("sample", "notes") is None
+    assert broker.get_streaming_session("sample", "notes") is peer
     row, = h.app.state.activity.list(agent_name="sample", event_type="cold_start_timeout")
     assert row["metadata"] == {"label": "notes", "resume_id": ""}
 
@@ -49,6 +50,21 @@ async def test_timeout_alerts_configured_destination_once(startup):
     assert name in message and "notes" in message and "timed out" in message
     warning, = h.app.state.activity.list(agent_name=name, event_type="watchdog_warn")
     assert warning["title"] == message
+
+
+async def test_timeout_alerts_once_with_sleeping_peer(startup):
+    h, send = startup
+    h.app.state.agents.set_owner_notification_destinations([DESTINATION])
+    peer = SimpleNamespace(state=SessionState.IDLE_SLEEPING)
+
+    async def register_peer(candidate):
+        h.app.state.broker.register_streaming(candidate.agent_name, peer, label="notes")
+
+    h.control.start_hook = register_peer
+    await _time_out(h, peer=peer)
+    send.assert_awaited_once()
+    message = send.await_args.args[3]
+    assert "sample" in message and "notes" in message and "timed out" in message
 
 
 async def test_timeout_logs_once_without_destination(startup, capsys):
