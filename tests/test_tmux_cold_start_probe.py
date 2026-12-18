@@ -170,11 +170,11 @@ async def test_pane_created_during_backoff_survives(startup, boot, monkeypatch, 
             # The API serializes creates here. Start an independent owner.
             await other.connect()
         else:
-            create = next(
-                r.endpoint for r in app.routes
-                if r.path == "/agents/{name}/streaming-sessions" and "POST" in r.methods
+            # Launch a competing owner independently of the label lock.
+            await closure_value(app, "_start_streaming_session")(
+                "sample", label="main",
+                resume_id=app.state.agents.get_streaming_session_id("sample", label="main"),
             )
-            await create(name="sample")
             other = broker._streaming["sample"]["main"]
         assert other is not sessions[0] and other.state == SessionState.CONNECTED
         resume.set()
@@ -277,11 +277,10 @@ async def test_interrupted_probe_preserves_peer(
         if fence:
             await broker._ensure_session_callback(name)
         else:
-            create = next(
-                r.endpoint for r in app.routes
-                if r.path == "/agents/{name}/streaming-sessions" and "POST" in r.methods
+            await closure_value(app, "_start_streaming_session")(
+                name, label="main",
+                resume_id=app.state.agents.get_streaming_session_id(name, label="main"),
             )
-            await create(name=name)
         peer = broker._streaming[name]["main"]
         assert peer is not candidate and peer._session_name == candidate._session_name
         assert peer.state == SessionState.CONNECTED and candidate.state == SessionState.BOOTING
