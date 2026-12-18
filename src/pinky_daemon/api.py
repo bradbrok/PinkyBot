@@ -12334,31 +12334,32 @@ npm run build</pre>
         }
 
     @app.post("/agents/{name}/streaming-sessions")
-    @_locked_agent
     async def create_streaming_session(name: str, label: str = "main"):
         """Create a new streaming session for an agent."""
-        if (hold := _storage_hold_for(name)) and hold["held"]:
-            raise _storage_hold_error(hold)
-        agent = agents.get(name)
-        if not agent:
-            raise HTTPException(404, f"Agent '{name}' not found")
+        # Registration follows connect. Wait for an in-flight start before
+        # deciding whether this label is free, and hold both locks through startup.
+        async with _session_scope(name, label):
+            if (hold := _storage_hold_for(name)) and hold["held"]:
+                raise _storage_hold_error(hold)
+            if not agents.get(name):
+                raise HTTPException(404, f"Agent '{name}' not found")
 
-        # Check if label already exists
-        existing = broker.list_streaming_sessions(name)
-        for s in existing:
-            if s["label"] == label:
+            existing = broker.list_streaming_sessions(name)
+            if broker._streaming.get(name, {}).get(label) is not None or any(
+                session["label"] == label for session in existing
+            ):
                 raise HTTPException(409, f"Streaming session '{label}' already exists for {name}")
 
-        try:
-            await _start_streaming_session(
-                name,
-                label=label,
-                resume_id=agents.get_streaming_session_id(name, label=label),
-            )
-            _log(f"api: created streaming session {name}/{label}")
-            return {"created": True, "agent": name, "label": label}
-        except Exception as e:
-            raise HTTPException(500, f"Failed to create streaming session: {e}")
+            try:
+                await _start_streaming_session(
+                    name,
+                    label=label,
+                    resume_id=agents.get_streaming_session_id(name, label=label),
+                )
+                _log(f"api: created streaming session {name}/{label}")
+                return {"created": True, "agent": name, "label": label}
+            except Exception as e:
+                raise HTTPException(500, f"Failed to create streaming session: {e}")
 
     @app.delete("/agents/{name}/streaming-sessions/{label}")
     @_locked_agent
