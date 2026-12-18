@@ -610,6 +610,17 @@ async def _coldstart_gate(agent_name: str, label: str):
             await asyncio.sleep(COLDSTART_SETTLE_SEC)
 
 
+class _TmuxLabelConflictError(HTTPException):
+    """A new label would take over another label's registered pane."""
+
+    def __init__(self, label: str, target: str, sibling: str):
+        super().__init__(
+            409,
+            f"Session label '{label}' would share tmux session '{target}' with label "
+            f"'{sibling}'; extra labels are not supported on this transport",
+        )
+
+
 async def _disconnect_failed_startup(ss):
     if getattr(ss, "_preserve_tmux_on_startup_cleanup", False) is True:
         await ss.disconnect(kill_tmux=False)
@@ -5335,6 +5346,17 @@ def create_api(
         ss._launch_transport = transport
         ss._launch_snapshot = copy.deepcopy(_launch_fingerprint(agent))
         ss._launch_provider_snapshot = _effective_launch_model(agent)
+
+        # A cold start reaps a pre-existing tmux target as stale. Check before
+        # connect or replacement teardown, even if the sibling is sleeping.
+        target = getattr(ss, "_session_name", None)
+        if target:
+            for other_label, sibling in broker._streaming.get(agent_name, {}).items():
+                if other_label == label or getattr(sibling, "_session_name", None) != target:
+                    continue
+                ss._preserve_tmux_on_startup_cleanup = True
+                await _cleanup_startup_candidate(ss)
+                raise _TmuxLabelConflictError(label, target, other_label)
         return ss
 
     async def _connect_prepared_session(ss):
@@ -12358,6 +12380,8 @@ npm run build</pre>
                 )
                 _log(f"api: created streaming session {name}/{label}")
                 return {"created": True, "agent": name, "label": label}
+            except _TmuxLabelConflictError:
+                raise
             except Exception as e:
                 raise HTTPException(500, f"Failed to create streaming session: {e}")
 
