@@ -144,6 +144,9 @@ class TestColdStartTimeoutAlert:
             app = _make_app(db_path)
             with TestClient(app) as client:
                 client.post("/agents", json={"name": "slow-agent", "model": "sonnet"})
+                app.state.agents.set_token(
+                    "slow-agent", "telegram", "fixture", settings={"account_id": "primary"},
+                )
                 app.state.agents.set_owner_notification_destinations([{
                     "platform": "telegram",
                     "account_id": "primary",

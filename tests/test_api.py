@@ -553,6 +553,9 @@ class TestAPI:
             working_dir=str(tmp_path / "retired-tmux"),
         )
         app.state.agents.retire("retired-tmux")
+        app.state.agents.set_token(
+            "billie", "slack", "fixture", settings={"account_id": "T_OWNER"},
+        )
         app.state.agents.set_owner_notification_destinations([
             {
                 "platform": "slack",
@@ -615,6 +618,9 @@ class TestAPI:
             runtime="codex_cli",
             transport="tmux",
             working_dir=str(tmp_path / "murzik"),
+        )
+        app.state.agents.set_token(
+            "murzik", "telegram", "fixture", settings={"account_id": "owner-bot"},
         )
         app.state.agents.set_owner_notification_destinations([
             {
@@ -707,6 +713,9 @@ class TestAPI:
                 transport="tmux",
                 working_dir=str(tmp_path / agent_name),
             )
+        app.state.agents.set_token(
+            "barsik", "telegram", "fixture", settings={"account_id": "deployment-main-bot"},
+        )
         app.state.agents.set_owner_notification_destinations([
             {
                 "platform": "telegram",
@@ -787,6 +796,9 @@ class TestAPI:
             transport="tmux",
             working_dir=str(tmp_path / "zeta-claude"),
         )
+        app.state.agents.set_token(
+            "zeta-claude", "telegram", "fixture", settings={"account_id": "owner-bot"},
+        )
         app.state.agents.set_owner_notification_destinations([
             {
                 "platform": "telegram",
@@ -864,6 +876,9 @@ class TestAPI:
                 transport="tmux",
                 working_dir=str(tmp_path / agent_name),
             )
+        app.state.agents.set_token(
+            "shared", "telegram", "fixture", settings={"account_id": "owner-bot"},
+        )
         app.state.agents.set_owner_notification_destinations([
             {
                 "platform": "telegram",

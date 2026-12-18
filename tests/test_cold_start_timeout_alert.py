@@ -24,6 +24,9 @@ def startup(lifecycle_harness, monkeypatch, tmp_path):
     h = lifecycle_harness
     set_flags(monkeypatch, "off")
     h.app.state.agents.register("sample", runtime="claude_sdk", working_dir=str(tmp_path))
+    h.app.state.agents.set_token(
+        "sample", "slack", "fixture", settings={"account_id": "workspace"},
+    )
     send = AsyncMock(return_value={"sent": True})
     monkeypatch.setattr(h.app.state.broker, "_send_callback", send)
     return h, send

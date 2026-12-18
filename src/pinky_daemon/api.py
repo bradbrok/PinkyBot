@@ -15153,6 +15153,26 @@ npm run build</pre>
             result = await result
         return result is True
 
+    def _owner_alert_sender(agent_name: str, destination: dict, *, kind: str) -> str:
+        """Choose a local sender without changing the configured owner destination."""
+        platform = destination["platform"]
+        account_id = destination["account_id"]
+        if agents.get_raw_token_for_account(agent_name, platform, account_id):
+            return agent_name
+
+        sender_name, _ = agents.resolve_owner_notification_sender(
+            agent_name, platform, account_id,
+        )
+        if sender_name and sender_name != agent_name:
+            _log(
+                f"api: OWNER_NOTIFY_ROUTE_FALLBACK for {kind} alert "
+                f"agent '{agent_name}' route "
+                f"{platform}/{account_id}/{destination['conversation_id']}: preferred "
+                "sender has no token for the destination account; using "
+                f"local sender '{sender_name}'"
+            )
+        return sender_name
+
     async def _notify_owner_alert(
         agent_name: str, message: str
     ) -> bool:
@@ -15203,25 +15223,8 @@ npm run build</pre>
             platform = destination["platform"]
             account_id = destination["account_id"]
             conversation_id = destination["conversation_id"]
-            preferred_bound = bool(agents.get_raw_token_for_account(
-                agent_name, platform, account_id,
-            ))
-            sender_name, _ = agents.resolve_owner_notification_sender(
-                agent_name, platform, account_id,
-            )
-
-            if not preferred_bound and sender_name:
-                # Another local sender holds a token for this account, so
-                # the route is still deliverable: one fallback line, not a
-                # failure, because a fallback that delivers is not a failure.
-                _log(
-                    "api: OWNER_NOTIFY_ROUTE_FALLBACK for scheduler alert "
-                    f"agent '{agent_name}' route "
-                    f"{platform}/{account_id}/{conversation_id}: preferred "
-                    "sender has no token for the destination account; using "
-                    f"local sender '{sender_name}'"
-                )
-            elif not preferred_bound:
+            sender_name = _owner_alert_sender(agent_name, destination, kind="scheduler")
+            if not sender_name:
                 error = (
                     f"no {platform} token bound to destination account "
                     f"{account_id} for preferred sender {agent_name}"
@@ -15233,7 +15236,7 @@ npm run build</pre>
                     f"{platform}/{account_id}/{conversation_id}: {error}"
                 )
                 continue
-            elif index > 0:
+            if index > 0 and sender_name == agent_name:
                 _log(
                     "api: OWNER_NOTIFY_ROUTE_FALLBACK for scheduler alert "
                     f"agent '{agent_name}': using canonical route "
@@ -15411,8 +15414,15 @@ npm run build</pre>
         last_error = "no configured destination accepted the alert"
         for destination in destinations:
             try:
+                sender_name = _owner_alert_sender(agent_name, destination, kind="watchdog")
+                if not sender_name:
+                    last_error = (
+                        f"no {destination['platform']} token bound to destination account "
+                        f"{destination['account_id']}"
+                    )
+                    continue
                 result = await send_callback(
-                    agent_name,
+                    sender_name,
                     destination["platform"],
                     destination["conversation_id"],
                     message,
