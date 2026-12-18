@@ -239,7 +239,7 @@ async def test_runner_error_with_same_message_is_not_retried(boot):
     ("state", 4, "PINKY_SESSION_CLASS_REBUILD"),
 ])
 async def test_interrupted_probe_preserves_peer(
-    startup, boot, tmp_path, monkeypatch, failure, delay, fence,
+    startup, boot, tmp_path, monkeypatch, capsys, failure, delay, fence,
 ):
     app, sessions, send = startup
     _, control, sleep = boot
@@ -327,6 +327,15 @@ async def test_interrupted_probe_preserves_peer(
         assert broker._streaming[name]["main"] is peer and await peer._tmux.has_session()
         control.new_session.assert_awaited_once()
         send.assert_not_awaited()
+        skipped = [
+            line for line in capsys.readouterr().err.splitlines()
+            if "alert" in line and "not sent" in line
+        ]
+        if failure in {"timeout", "probe_timeout"}:
+            assert len(skipped) == 1
+            assert "sample/main" in skipped[0] and "served by a live session" in skipped[0]
+        else:
+            assert not skipped
     finally:
         release.set()
         await asyncio.gather(first, return_exceptions=True)

@@ -131,11 +131,10 @@ class TestColdStartTimeoutAlert:
         async def hang_connect(self):
             await asyncio.sleep(30)
 
-        sent: list[str] = []
+        sent = []
 
-        async def recorder(agent_name, platform, chat_id, content, *,
-                           reply_to="", parse_mode="", silent=False):
-            sent.append(content)
+        async def recorder(agent_name, platform, chat_id, content, /, *, account_id):
+            sent.append((agent_name, platform, chat_id, content, account_id))
             return {"sent": True}
 
         with tempfile.TemporaryDirectory() as tmpdir, \
@@ -145,7 +144,12 @@ class TestColdStartTimeoutAlert:
             app = _make_app(db_path)
             with TestClient(app) as client:
                 client.post("/agents", json={"name": "slow-agent", "model": "sonnet"})
-                app.state.agents.get_owner_profile = lambda: {"chat_id": "777"}
+                app.state.agents.set_owner_notification_destinations([{
+                    "platform": "telegram",
+                    "account_id": "primary",
+                    "conversation_id": "777",
+                    "principal_id": "owner",
+                }])
                 broker = app.state.broker
                 broker._send_callback = recorder
                 ensure = broker._ensure_session_callback
@@ -154,7 +158,12 @@ class TestColdStartTimeoutAlert:
                     asyncio.run(ensure("slow-agent"))
 
                 assert sent, "owner alert never reached the broker send callback"
-                assert "cold-start" in sent[0]
+                assert len(sent) == 1
+                name, platform, chat_id, content, account_id = sent[0]
+                assert (name, platform, chat_id, account_id) == (
+                    "slow-agent", "telegram", "777", "primary",
+                )
+                assert "cold-start" in content and "slow-agent" in content and "main" in content
 
 
 class TestIMessageOutbound:
