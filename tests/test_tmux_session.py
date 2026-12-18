@@ -376,8 +376,13 @@ def _make_mock_tmux(*, has_session_initial: bool = False) -> MagicMock:
             return has_session_initial
         return call_number % 2 == 0
 
+    async def _new_session(*, before_dispatch=None, **kwargs):
+        if before_dispatch is not None:
+            before_dispatch()
+        return _ok()
+
     tmux.has_session = AsyncMock(side_effect=_has_session)
-    tmux.new_session = AsyncMock(return_value=_ok())
+    tmux.new_session = AsyncMock(side_effect=_new_session)
     tmux.kill_session = AsyncMock(return_value=_ok())
     tmux.rename_session = AsyncMock(return_value=_ok())
     tmux.send_keys = AsyncMock(return_value=_ok())
@@ -1897,13 +1902,21 @@ async def test_concurrent_cold_start_runs_one_tmux_spawn() -> None:
     spawn_started = asyncio.Event()
     spawn_count = 0
 
-    async def blocking_new_session(*, cwd, command, env=None, codex_headers=False):
-        assert codex_headers is True
+    async def blocking_new_session(
+        *, cwd, command, env=None, codex_headers=False, before_dispatch=None,
+        on_dispatch_result=None,
+    ):
         nonlocal spawn_count
+        assert codex_headers is True
+        if before_dispatch is not None:
+            before_dispatch()
         spawn_count += 1
         spawn_started.set()
         await release_spawn.wait()
-        return _ok()
+        result = _ok()
+        if on_dispatch_result is not None:
+            on_dispatch_result(result)
+        return result
 
     tmux.new_session = AsyncMock(side_effect=blocking_new_session)
     ss, _ = _make_session(tmux=tmux)
@@ -1942,11 +1955,19 @@ async def test_concurrent_cold_start_subscriber_raises_on_owner_dead() -> None:
     release_spawn = asyncio.Event()
     spawn_started = asyncio.Event()
 
-    async def failing_new_session(*, cwd, command, env=None, codex_headers=False):
+    async def failing_new_session(
+        *, cwd, command, env=None, codex_headers=False, before_dispatch=None,
+        on_dispatch_result=None,
+    ):
         assert codex_headers is True
+        if before_dispatch is not None:
+            before_dispatch()
         spawn_started.set()
         await release_spawn.wait()
-        return _fail("rc=1")
+        result = _fail("rc=1")
+        if on_dispatch_result is not None:
+            on_dispatch_result(result)
+        return result
 
     tmux.new_session = AsyncMock(side_effect=failing_new_session)
     ss, _ = _make_session(tmux=tmux)

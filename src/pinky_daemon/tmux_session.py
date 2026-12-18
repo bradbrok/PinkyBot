@@ -1011,6 +1011,8 @@ class _TmuxControl:
         inherit: str = "all",
         granted: tuple[str, ...] = (),
         codex_headers: bool = False,
+        before_dispatch: Callable[[], None] | None = None,
+        on_dispatch_result: Callable[[TmuxCommandResult], None] | None = None,
     ) -> TmuxCommandResult:
         """Spawn using isolated Python to consume private JSON before shell exec."""
         if self.cleanup_only:
@@ -1085,7 +1087,14 @@ class _TmuxControl:
             args.append(command)
             if self._runner is not runner:
                 raise RuntimeError("launch execution namespace changed")
+            # Keep the handoff synchronous with dispatch. Verification and
+            # staging can suspend without ever sending new-session.
+            if before_dispatch is not None:
+                before_dispatch()
             result = await self._run(*args)
+            # Publish the reply before nonce cleanup can re-raise cancellation.
+            if on_dispatch_result is not None:
+                on_dispatch_result(result)
             if result.ok:
                 result.launch_env = receipt
             else:
@@ -4573,6 +4582,19 @@ class TmuxSession(TransportReplacementMixin):
 
         launch_env = None
 
+        def _before_dispatch() -> None:
+            # Even a cancelled dispatch may have created a child.
+            self._preserve_tmux_on_startup_cleanup = False
+
+        def _on_dispatch_result(result: TmuxCommandResult) -> None:
+            # A peer can claim the name during staging. Only tmux's
+            # explicit refusal proves this dispatch created no child.
+            if (
+                result.returncode == 1
+                and result.stderr.strip() == f"duplicate session: {self._tmux.session_name}"
+            ):
+                self._preserve_tmux_on_startup_cleanup = True
+
         async def _spawn():
             nonlocal launch_env
             # Container is up (started above, outside this umbrella): seed its
@@ -4606,11 +4628,12 @@ class TmuxSession(TransportReplacementMixin):
             options = launch_policy.spawn_options(env)
             if self._scrub_codex_headers or self._uses_claude_host_payload(launch_policy):
                 options["codex_headers"] = True
+            if self._preserve_tmux_on_startup_cleanup:
+                options["before_dispatch"] = _before_dispatch
+                options["on_dispatch_result"] = _on_dispatch_result
             # Stamp before process creation so even an immediate current-
             # session hook POST is correctly considered fresh.
             session_started_at = time.time()
-            # From this point even a cancelled command may have created a child.
-            self._preserve_tmux_on_startup_cleanup = False
             result = await self._tmux.new_session(
                 cwd=cwd, command=claude_cmd, env=env, **options,
             )
