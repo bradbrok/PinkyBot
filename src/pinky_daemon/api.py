@@ -181,6 +181,8 @@ from pinky_daemon.broker import (
     INBOUND_MESSAGE_FIELDS,
     BrokerMessage,
     MessageBroker,
+    log_tmux_label,
+    unsupported_tmux_label,
 )
 from pinky_daemon.codex_home import codex_home_for, per_agent_codex_home_enabled
 from pinky_daemon.context_window import resolve_context_window
@@ -611,14 +613,16 @@ async def _coldstart_gate(agent_name: str, label: str):
 
 
 class _TmuxLabelConflictError(HTTPException):
-    """A new label would take over another label's registered pane."""
+    """A tmux agent has a single pane, owned by its main session."""
 
-    def __init__(self, label: str, target: str, sibling: str):
-        super().__init__(
-            409,
-            f"Session label '{label}' would share tmux session '{target}' with label "
-            f"'{sibling}'; extra labels are not supported on this transport",
-        )
+    def __init__(self):
+        super().__init__(409, "extra labels are not supported on this transport")
+
+
+def _check_session_label(agent, label: str) -> None:
+    if unsupported_tmux_label(agent, label):
+        log_tmux_label(agent.name, label, "refuse")
+        raise _TmuxLabelConflictError()
 
 
 async def _disconnect_failed_startup(ss):
@@ -4463,7 +4467,7 @@ def create_api(
                     except Exception:
                         fresh = True
 
-                    if fresh:
+                    if fresh and not unsupported_tmux_label(agent, agent_entry.get("label", "main")):
                         restart_lines = [f"System restarted at {restart_time}."]
                         if in_progress:
                             restart_lines.append(f"You were mid-task: {in_progress}")
@@ -5100,6 +5104,7 @@ def create_api(
         )
 
         agent = agent_snapshot if agent_snapshot is not None else agents.get(agent_name)
+        _check_session_label(agent, label)
         if not agent or not agent.enabled:
             return None
 
@@ -5347,7 +5352,6 @@ def create_api(
         ss._launch_snapshot = copy.deepcopy(_launch_fingerprint(agent))
         ss._launch_provider_snapshot = _effective_launch_model(agent)
 
-        await _guard_tmux_target(agent_name, label, ss)
         return ss
 
     def _tmux_siblings(name, label, target):
@@ -5358,36 +5362,6 @@ def create_api(
             for other_label, sibling in broker._streaming.get(name, {}).items()
             if other_label != label and getattr(sibling, "_session_name", None) == target
         ]
-
-    async def _guard_tmux_target(name, label, ss):
-        # A cold start reaps a pre-existing tmux target as stale. Main can
-        # reclaim it from a mapped or restored label, but never the reverse.
-        target = getattr(ss, "_session_name", None)
-        for other_label, sibling in _tmux_siblings(name, label, target):
-            if broker.get_streaming_session(name, other_label) is not sibling:
-                continue
-            _log("streaming-start: tmux label conflict " + json.dumps({
-                "agent": name,
-                "label": label,
-                "sibling": other_label,
-                "target": target,
-                "action": "retire" if label == "main" else "refuse",
-            }))
-            if label != "main":
-                await _cleanup_startup_candidate(ss, preserve_tmux=True)
-                raise _TmuxLabelConflictError(label, target, other_label)
-
-            # An empty label means "all" to unregister_streaming. Preserve
-            # unrelated entries, including a main undergoing class replacement.
-            if not other_label and len(broker._streaming[name]) > 1:
-                del broker._streaming[name][other_label]
-            else:
-                broker.unregister_streaming(name, label=other_label)
-            key = (name, other_label)
-            if _resume_owners.get(key) is sibling:
-                _resume_owners.pop(key)
-                _resume_epochs[key] = object()
-            await _cleanup_startup_candidate(sibling, preserve_tmux=True)
 
     async def _connect_prepared_session(ss):
         if (hold := _storage_hold_for(ss.agent_name)) and hold["held"]:
@@ -5642,6 +5616,8 @@ def create_api(
             async with _session_scope(agent_name, label):
                 if (hold := _storage_hold_for(agent_name)) and hold["held"]:
                     raise _storage_hold_error(hold)
+                if label != "main":
+                    _check_session_label(agents.get(agent_name), label)
                 await _settle_startup_debt(agent_name, label)
                 return await _start_streaming_session_unchecked(
                     agent_name, label=label, resume_id=resume_id,
@@ -5767,6 +5743,7 @@ def create_api(
         agent = agents.get(name)
         if not agent or not agent.enabled:
             raise HTTPException(409, "Agent missing or disabled")
+        _check_session_label(launch_agent if launch_agent is not None else agent, label)
         _expected_session_class(agent)
         if implicit:
             queue = getattr(old, "_message_queue", None)
@@ -5907,6 +5884,8 @@ def create_api(
                 async with _session_scope(agent_name, label):
                     if (hold := _storage_hold_for(agent_name)) and hold["held"]:
                         raise _storage_hold_error(hold)
+                    if label != "main":
+                        _check_session_label(agents.get(agent_name), label)
                     await _settle_startup_debt(agent_name, label)
                     ss = broker._streaming.get(agent_name, {}).get(label)
                     agent = agents.get(agent_name)
@@ -5938,6 +5917,8 @@ def create_api(
                     raise HTTPException(409, "Session transition still in progress")
                 await asyncio.sleep(_INBOUND_RECONNECT_POLL_SEC)
 
+        if label != "main":
+            _check_session_label(agents.get(agent_name), label)
         sessions = broker._streaming.get(agent_name, {})
         ss = sessions.get(label)
         if ss and ss.state == TransportSessionState.CONNECTED:
@@ -12365,8 +12346,10 @@ npm run build</pre>
     @app.put("/agents/{name}/channel-sessions/{chat_id}")
     async def set_channel_session(name: str, chat_id: str, session_label: str = "main"):
         """Assign a channel to a streaming session label."""
-        if not agents.get(name):
+        agent = agents.get(name)
+        if not agent:
             raise HTTPException(404, f"Agent '{name}' not found")
+        _check_session_label(agent, session_label)
         agents.set_channel_session(name, chat_id, session_label)
         return {"updated": True, "chat_id": chat_id, "session_label": session_label}
 
@@ -12397,8 +12380,10 @@ npm run build</pre>
         async with _session_scope(name, label):
             if (hold := _storage_hold_for(name)) and hold["held"]:
                 raise _storage_hold_error(hold)
-            if not agents.get(name):
+            agent = agents.get(name)
+            if not agent:
                 raise HTTPException(404, f"Agent '{name}' not found")
+            _check_session_label(agent, label)
 
             existing = broker.list_streaming_sessions(name)
             if broker._streaming.get(name, {}).get(label) is not None or any(
@@ -13901,6 +13886,7 @@ npm run build</pre>
         if not content:
             raise HTTPException(400, "content is required")
 
+        _check_session_label(agent, session)
         label = session or "main"
 
         # Get streaming session by label — auto-wake if not connected
@@ -14872,7 +14858,7 @@ npm run build</pre>
         return {"sent": True, "agent": agent_name}
 
     @app.post("/agents/{agent_name}/wake")
-    async def wake_agent(agent_name: str, prompt: str = ""):
+    async def wake_agent(agent_name: str, prompt: str = "", label: str = "main"):
         """Manually trigger a wake for an agent's streaming main session."""
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
             raise _storage_hold_error(hold)
@@ -14880,6 +14866,7 @@ npm run build</pre>
         if not agent:
             raise HTTPException(404, f"Agent '{agent_name}' not found")
 
+        _check_session_label(agent, label)
         wake_prompt = prompt or "Manual wake trigger"
         _log(f"api: waking agent {agent_name} with prompt: {wake_prompt[:80]}...")
 
@@ -14911,7 +14898,10 @@ npm run build</pre>
         """Queue a wake and return its exact per-prompt delivery receipt."""
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
             return False
-        del session_id  # Streaming is now the canonical main runtime.
+        # Scheduler IDs include the complete agent name, which can contain hyphens.
+        prefix = f"{agent_name}-"
+        if session_id and session_id.startswith(prefix) and session_id != prefix + "main":
+            _check_session_label(agents.get(agent_name), session_id[len(prefix):])
         ss = await _ensure_streaming_session(agent_name, label="main")
         if not ss:
             _log(f"scheduler: no streaming main session for {agent_name}, skipping wake")
@@ -15406,6 +15396,9 @@ npm run build</pre>
         """Recovery callback: stop + reconnect a single stuck streaming session."""
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
             return False
+        if label != "main" and unsupported_tmux_label(agents.get(agent_name), label):
+            log_tmux_label(agent_name, label, "refuse")
+            return False
         _log(f"watchdog: recovering {agent_name}/{label} — {reason}")
         try:
             activity.log(
@@ -15853,11 +15846,16 @@ npm run build</pre>
             entries = manifest.get("agents", {})
             if not isinstance(entries, dict):
                 raise ValueError("agents must be an object")
-            return {
-                str(name): str(entry.get("label") or "main")
-                for name, entry in entries.items()
-                if isinstance(entry, dict) and name
-            }
+            sessions = {}
+            for name, entry in entries.items():
+                if not isinstance(entry, dict) or not name:
+                    continue
+                label = entry.get("label", "main")
+                if label != "main" and unsupported_tmux_label(agents.get(name), label):
+                    log_tmux_label(name, label, "restore_main")
+                    label = "main"
+                sessions[name] = str(label or "main")
+            return sessions
         except Exception as exc:
             _log(f"startup: restart manifest reconciliation skipped ({exc})")
             return {}

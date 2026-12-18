@@ -76,6 +76,14 @@ def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def unsupported_tmux_label(agent, label: str) -> bool:
+    return label != "main" and (getattr(agent, "transport", "") or "").strip() == "tmux"
+
+
+def log_tmux_label(agent_name: str, label: str, action: str) -> None:
+    _log("tmux label: " + json.dumps({"agent": agent_name, "label": label, "action": action}))
+
+
 class InjectResult(NamedTuple):
     """Outcome of a live agent-message injection attempt.
 
@@ -1797,7 +1805,11 @@ class MessageBroker:
                 _log(f"broker: queued pending message for {agent_name} (key={approval_key}, sender={message.sender_name})")
                 return
 
-        # 2. Approved — route via streaming session
+        # 2. Approved — route via streaming session. Only live traffic gets
+        # a user notice. Replay and pre-authorized callers need a failed handoff.
+        if error := self.streaming_route_error(agent_name, message.chat_id):
+            await self._send_message(agent_name, message.platform, message.chat_id, error)
+            return
         await self._route_streaming(agent_name, message)
 
         # 3. Log to activity feed
@@ -2093,24 +2105,42 @@ class MessageBroker:
 
     # ── Streaming Session Support ─────────────────────────
 
-    def _get_streaming_session(self, agent_name: str, chat_id: str = ""):
-        """Get the streaming session for an agent + channel.
+    def _mapped_label(self, agent_name: str, chat_id: str, *, report=True) -> str | None:
+        """Resolve the raw assignment before any fallback, including an empty label."""
+        label = self._registry.get_channel_session(agent_name, chat_id) if chat_id else "main"
+        if label == "main":
+            return label
 
-        Looks up the channel→session assignment, falls back to 'main'.
-        """
-        sessions = self._streaming.get(agent_name, {})
-        if not sessions:
+        # A transport edit can leave the old tmux main serving this agent.
+        from pinky_daemon.tmux_session import TmuxSession
+
+        main = self.get_streaming_session(agent_name)
+        if isinstance(main, TmuxSession) or unsupported_tmux_label(
+            self._registry.get(agent_name), label,
+        ):
+            if report:
+                log_tmux_label(agent_name, label, "refuse")
+                self._stats["routed_failed"] += 1
             return None
-        if chat_id:
-            label = self._registry.get_channel_session(agent_name, chat_id)
-            session = sessions.get(label)
-            # Return the mapped session in ANY state so _route_streaming's
-            # auto-wake / wait-for-reconnect logic operates on the assigned
-            # session instead of leaking the message into 'main'.
-            if session is not None:
-                return session
-        # Fall back to main
-        return sessions.get("main")
+        return label
+
+    def streaming_route_error(self, agent_name: str, chat_id: str) -> str:
+        """Preflight live messages and button choices before acknowledging them."""
+        if self._mapped_label(agent_name, chat_id) is None:
+            return (
+                "[delivery error] This chat is routed to a session this agent can't run. "
+                "Ask the owner to change the chat's routing."
+            )
+        return ""
+
+    def _get_streaming_session(self, agent_name: str, chat_id: str = "", label: str | None = None):
+        """Use the assigned session in any state before falling back to main."""
+        if label is None:
+            label = self._mapped_label(agent_name, chat_id, report=False)
+            if label is None:
+                return None
+        sessions = self._streaming.get(agent_name, {})
+        return sessions.get(label, sessions.get("main"))
 
     def _listener_allows_route(self, agent_name, streaming=None) -> bool:
         allowed = (self._api_readiness is None
@@ -2148,11 +2178,14 @@ class MessageBroker:
         # callers and ferry ACKs must refuse promptly while the API is held.
         if not self._listener_allows_route(agent_name):
             return False
-        streaming = self._get_streaming_session(agent_name, message.chat_id)
+        mapped = self._mapped_label(agent_name, message.chat_id)
+        if mapped is None:
+            return False
+        streaming = self._get_streaming_session(agent_name, message.chat_id, mapped)
         compatible = (getattr(self, "_compatible_delivery", None)
                       if os.environ.get("PINKY_SESSION_CLASS_REBUILD", "0") == "1" else None)
         if compatible:
-            label = self._registry.get_channel_session(agent_name, message.chat_id) or "main"
+            label = mapped or "main"
             try:
                 streaming = await self._ensure_session_callback(agent_name, label=label)
             except Exception:
@@ -2218,12 +2251,8 @@ class MessageBroker:
             and self._ensure_session_callback
             and not idle_wake_attempted
         ):
-            label = "main"
+            label = mapped or "main"
             try:
-                if message.chat_id:
-                    mapped = self._registry.get_channel_session(agent_name, message.chat_id)
-                    if mapped:
-                        label = mapped
                 _log(f"broker: {agent_name} has no live session — cold-starting via ensurer (label={label})")
                 streaming = await self._ensure_session_callback(agent_name, label=label)
                 if streaming and streaming.state == SessionState.CONNECTED:
@@ -2250,7 +2279,10 @@ class MessageBroker:
             while time.monotonic() < deadline:
                 await asyncio.sleep(_INBOUND_RECONNECT_POLL_SEC)
                 if compatible:
-                    streaming = self._get_streaming_session(agent_name, message.chat_id)
+                    current = self._mapped_label(agent_name, message.chat_id)
+                    if current is None:
+                        return False
+                    streaming = self._get_streaming_session(agent_name, message.chat_id, current)
                 if streaming and streaming.state == SessionState.CONNECTED:
                     _log(f"broker: {agent_name} reconnect completed — resuming delivery")
                     break
@@ -2948,7 +2980,7 @@ class MessageBroker:
             sessions.pop(label, None)
             if not sessions:
                 self._streaming.pop(agent_name, None)
-            _log(f"broker: unregistered streaming session for {agent_name}/{label}")
+            _log(f"broker: unregistered streaming session for {agent_name}/{label!a}")
         else:
             self._streaming.pop(agent_name, None)
             _log(f"broker: unregistered all streaming sessions for {agent_name}")

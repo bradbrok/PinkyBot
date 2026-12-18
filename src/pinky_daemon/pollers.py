@@ -1962,6 +1962,11 @@ class BrokerSlackPoller:
             if not self._broker.button_tap_allowed(message):
                 _log(f"{prefix} refused ({clicker}, {channel}, {card_ts})")
                 return
+            if error := self._broker.streaming_route_error(self._agent_name, channel):
+                await self._tap_respond(payload.get("response_url"), {
+                    "response_type": "ephemeral", "replace_original": False, "text": error,
+                })
+                return
             # No await separates the marker check and the synchronous durable claim.
             already_chosen = not self._broker.claim_button_card(
                 self._agent_name, "slack", channel, card_ts,

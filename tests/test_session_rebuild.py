@@ -489,7 +489,7 @@ async def test_model_guard_default_off_independent_of_rebuild(harness, monkeypat
     assert response.status_code == 200, response.text
 
 
-async def test_mapped_label_rebuild_preserves_main_and_delivers_to_replacement(harness):
+async def test_mapped_label_rebuild_to_tmux_preserves_both_sessions_without_delivery(harness):
     h = harness
     main = h.seed()
     old = h.seed(label="secondary")
@@ -500,9 +500,18 @@ async def test_mapped_label_rebuild_preserves_main_and_delivers_to_replacement(h
         content="Continue", agent_name="sample",
     ))
     sessions = h.app.state.broker._streaming["sample"]
-    assert delivered is True
+    assert delivered is False
+    assert sessions == {"main": main, "secondary": old}
+    assert not any(action in {"connect", "disconnect", "send"} for action, _ in h.trace)
+
+    # A compatible multi-session target can still replace just the mapped label.
+    h.target(("codex_cli", "sdk"))
+    assert await h.app.state.broker._route_streaming("sample", BrokerMessage(
+        platform="web", chat_id="channel", sender_name="User", sender_id="user",
+        content="Continue", agent_name="sample",
+    ))
     assert sessions["main"] is main
-    assert type(sessions["secondary"]) is CodexTmuxSession
+    assert type(sessions["secondary"]) is CodexSession
     assert sessions["secondary"] is not old
     assert ("send", sessions["secondary"]) in h.trace
     assert ("send", main) not in h.trace
