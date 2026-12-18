@@ -43,6 +43,11 @@ from pinky_daemon.transport_state import SessionState
 _INBOUND_RECONNECT_WAIT_SEC = 20.0
 _INBOUND_RECONNECT_POLL_SEC = 0.25
 
+_LABEL_ROUTE_ERROR = (
+    "[delivery error] This chat is routed to a session this agent can't run. "
+    "Ask the owner to change the chat's routing."
+)
+
 # Bound reservations for deliveries that remain in flight beyond the retry window.
 _OUTBOUND_INFLIGHT_MAX_SEC = 600.0
 
@@ -1828,13 +1833,18 @@ class MessageBroker:
 
         # 2. Approved — route via streaming session. Only live traffic gets
         # a user notice. Replay and pre-authorized callers need a failed handoff.
-        if error := self.streaming_route_error(agent_name, message.chat_id):
+        mapped = self._mapped_label(agent_name, message.chat_id)
+        refused = mapped is None
+        if not refused and await self._route_streaming(agent_name, message) is False:
+            # A transport edit may have overtaken the request. The failing
+            # check already logged the raw label, so only send the notice here.
+            refused = self._label_refused(agent_name, mapped, report=False)
+        if refused:
             if message.platform == "slack":
-                await self._send_slack_route_error(message, error)
+                await self._send_slack_route_error(message, _LABEL_ROUTE_ERROR)
             else:
-                await self._send_message(agent_name, message.platform, message.chat_id, error)
+                await self._send_message(agent_name, message.platform, message.chat_id, _LABEL_ROUTE_ERROR)
             return
-        await self._route_streaming(agent_name, message)
 
         # 3. Log to activity feed
         if self._activity:
@@ -2129,29 +2139,26 @@ class MessageBroker:
 
     # ── Streaming Session Support ─────────────────────────
 
-    def _mapped_label(self, agent_name: str, chat_id: str, *, report=True) -> str | None:
-        """Resolve the raw assignment before any fallback, including an empty label."""
-        label = self._registry.get_channel_session(agent_name, chat_id) if chat_id else "main"
-        if is_main_session_label(label):
-            return label
-
-        if unsupported_tmux_label(
+    def _label_refused(self, agent_name: str, label: str, *, report=True) -> bool:
+        if is_main_session_label(label) or not unsupported_tmux_label(
             self._registry.get(agent_name), label, self._streaming.get(agent_name, {}).values(),
         ):
-            if report:
-                log_tmux_label(agent_name, label, "refuse")
-                self._stats["routed_failed"] += 1
-            return None
-        return label
+            return False
+        if report:
+            log_tmux_label(agent_name, label, "refuse")
+            self._stats["routed_failed"] += 1
+        return True
+
+    def _mapped_label(self, agent_name: str, chat_id: str, *, report=True) -> str | None:
+        """Resolve the raw assignment before any fallback, including an empty label."""
+        label = self._registry.get_channel_session(agent_name, chat_id) if chat_id else None
+        if label is None:
+            label = "main"
+        return None if self._label_refused(agent_name, label, report=report) else label
 
     def streaming_route_error(self, agent_name: str, chat_id: str) -> str:
         """Preflight live messages and button choices before acknowledging them."""
-        if self._mapped_label(agent_name, chat_id) is None:
-            return (
-                "[delivery error] This chat is routed to a session this agent can't run. "
-                "Ask the owner to change the chat's routing."
-            )
-        return ""
+        return _LABEL_ROUTE_ERROR if self._mapped_label(agent_name, chat_id) is None else ""
 
     def _get_streaming_session(self, agent_name: str, chat_id: str = "", label: str | None = None):
         """Use the assigned session in any state before falling back to main."""
@@ -2159,9 +2166,7 @@ class MessageBroker:
             label = self._mapped_label(agent_name, chat_id, report=False)
             if label is None:
                 return None
-        elif not is_main_session_label(label) and unsupported_tmux_label(
-            self._registry.get(agent_name), label, self._streaming.get(agent_name, {}).values(),
-        ):
+        elif self._label_refused(agent_name, label, report=False):
             return None
         sessions = self._streaming.get(agent_name, {})
         return sessions.get(label, sessions.get("main"))
@@ -2205,13 +2210,23 @@ class MessageBroker:
         mapped = self._mapped_label(agent_name, message.chat_id)
         if mapped is None:
             return False
-        streaming = self._get_streaming_session(agent_name, message.chat_id, mapped)
+        # Legacy SDK mappings can be explicitly empty. Only the effective
+        # target defaults to main. The original key must survive every await.
+        label = "main" if mapped == "" else mapped
+        streaming = self._get_streaming_session(agent_name, message.chat_id, label)
+
+        async def ensure(target):
+            if target == mapped:
+                return await self._ensure_session_callback(agent_name, label=target)
+            return await self._ensure_session_callback(
+                agent_name, label=target, requested_label=mapped,
+            )
+
         compatible = (getattr(self, "_compatible_delivery", None)
                       if os.environ.get("PINKY_SESSION_CLASS_REBUILD", "0") == "1" else None)
         if compatible:
-            label = mapped or "main"
             try:
-                streaming = await self._ensure_session_callback(agent_name, label=label)
+                streaming = await ensure(label)
             except Exception:
                 return False
         idle_wake_attempted = False
@@ -2248,9 +2263,7 @@ class MessageBroker:
                             (key for key, session in labels.items() if session is streaming),
                             "main",
                         )
-                        streaming = await self._ensure_session_callback(
-                            agent_name, label=label
-                        )
+                        streaming = await ensure(label)
                     else:
                         await streaming.connect()
                     if streaming and streaming.state == SessionState.CONNECTED:
@@ -2259,6 +2272,8 @@ class MessageBroker:
                         _log(f"broker: {agent_name} auto-wake did not connect")
                         streaming = None
                 except Exception as e:
+                    if self._label_refused(agent_name, mapped, report=False):
+                        return False
                     _log(f"broker: {agent_name} auto-wake failed: {e}")
                     streaming = None
 
@@ -2275,13 +2290,14 @@ class MessageBroker:
             and self._ensure_session_callback
             and not idle_wake_attempted
         ):
-            label = mapped or "main"
             try:
                 _log(f"broker: {agent_name} has no live session — cold-starting via ensurer (label={label})")
-                streaming = await self._ensure_session_callback(agent_name, label=label)
+                streaming = await ensure(label)
                 if streaming and streaming.state == SessionState.CONNECTED:
                     _log(f"broker: {agent_name} cold-started successfully")
             except Exception as e:
+                if self._label_refused(agent_name, mapped, report=False):
+                    return False
                 _log(f"broker: {agent_name} cold-start failed: {e}")
                 streaming = None
 
@@ -2311,6 +2327,8 @@ class MessageBroker:
                     _log(f"broker: {agent_name} reconnect completed — resuming delivery")
                     break
 
+        if self._label_refused(agent_name, mapped):
+            return False
         if not streaming or streaming.state != SessionState.CONNECTED:
             _log(f"broker: streaming session for {agent_name} not connected, dropping message")
             self._stats["errors"] += 1
@@ -2391,7 +2409,7 @@ class MessageBroker:
                 if not self._listener_allows_route(agent_name, streaming):
                     return False
                 streaming, accepted = await compatible(
-                    agent_name, prompt, label=label, platform=message.platform,
+                    agent_name, prompt, label=label, requested_label=mapped, platform=message.platform,
                     chat_id=message.chat_id, message_id=message.message_id, agent_hint=hint,
                     require_api_ready=True,
                 )
@@ -2403,6 +2421,8 @@ class MessageBroker:
                 return False
         else:
             if not self._listener_allows_route(agent_name, streaming):
+                return False
+            if self._label_refused(agent_name, mapped):
                 return False
             accepted = await streaming.send(
                 prompt, platform=message.platform, chat_id=message.chat_id,

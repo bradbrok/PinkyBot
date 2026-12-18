@@ -5877,7 +5877,9 @@ def create_api(
                 raise HTTPException(503, "Restart did not connect")
             return ss
 
-    async def _ensure_streaming_session(agent_name: str, *, label: str = "main"):
+    async def _ensure_streaming_session(
+        agent_name: str, *, label: str = "main", requested_label: str | None = None,
+    ):
         """Return a connected streaming session for an agent label.
 
         State-aware so RECONNECTING doesn't race an in-flight reconnect
@@ -5897,6 +5899,11 @@ def create_api(
         """
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
             raise _storage_hold_error(hold)
+        # The SDK may use main for a missing or empty label. Keep the original
+        # request through lock acquisition, before touching even cleanup debt.
+        route_label = (
+            requested_label if is_main_session_label(label) and requested_label is not None else label
+        )
         if _rebuild_enabled():
             from pinky_daemon.broker import _INBOUND_RECONNECT_POLL_SEC, _INBOUND_RECONNECT_WAIT_SEC
 
@@ -5905,8 +5912,9 @@ def create_api(
                 async with _session_scope(agent_name, label):
                     if (hold := _storage_hold_for(agent_name)) and hold["held"]:
                         raise _storage_hold_error(hold)
-                    _check_session_label(agent_name, label)
+                    _check_session_label(agent_name, route_label)
                     await _settle_startup_debt(agent_name, label)
+                    _check_session_label(agent_name, route_label)
                     ss = broker._streaming.get(agent_name, {}).get(label)
                     agent = agents.get(agent_name)
                     if not agent or not agent.enabled:
@@ -5937,7 +5945,7 @@ def create_api(
                     raise HTTPException(409, "Session transition still in progress")
                 await asyncio.sleep(_INBOUND_RECONNECT_POLL_SEC)
 
-        _check_session_label(agent_name, label)
+        _check_session_label(agent_name, route_label)
         sessions = broker._streaming.get(agent_name, {})
         ss = sessions.get(label)
         if ss and ss.state == TransportSessionState.CONNECTED:
@@ -5959,7 +5967,7 @@ def create_api(
         async with _lifecycle(agent_name), (_label_scope(agent_name, label) if _startup_fencing_enabled() else lock):
             if (hold := _storage_hold_for(agent_name)) and hold["held"]:
                 raise _storage_hold_error(hold)
-            _check_session_label(agent_name, label)
+            _check_session_label(agent_name, route_label)
             # Re-check under the lock: a concurrent caller may have started
             # or reconnected the session while we waited.
             sessions = broker._streaming.get(agent_name, {})
@@ -6032,7 +6040,9 @@ def create_api(
         if (hold := _storage_hold_for(name)) and hold["held"]:
             raise _storage_hold_error(hold)
         for _ in range(3):
-            ss = await _ensure_streaming_session(name, label=label)
+            ss = await _ensure_streaming_session(
+                name, label=label, requested_label=requested_label,
+            )
             async with _session_scope(name, label):
                 if (hold := _storage_hold_for(name)) and hold["held"]:
                     raise _storage_hold_error(hold)
@@ -12371,12 +12381,16 @@ npm run build</pre>
         }
 
     @app.put("/agents/{name}/channel-sessions/{chat_id}")
-    async def set_channel_session(name: str, chat_id: str, session_label: str = "main"):
+    async def set_channel_session(name: str, chat_id: str, session_label: str | None = None):
         """Assign a channel to a streaming session label."""
         agent = agents.get(name)
         if not agent:
             raise HTTPException(404, f"Agent '{name}' not found")
+        if session_label is None:
+            session_label = "main"
         _check_session_label(name, session_label, agent=agent)
+        if not session_label.strip() or not session_label.isprintable():
+            raise HTTPException(400, "Session label must be nonempty and printable")
         agents.set_channel_session(name, chat_id, session_label)
         return {"updated": True, "chat_id": chat_id, "session_label": session_label}
 
@@ -13928,7 +13942,9 @@ npm run build</pre>
         streaming = sessions.get(label)
         if not streaming or streaming.state != TransportSessionState.CONNECTED:
             _log(f"api: chat to '{name}' session '{label}' — not connected, auto-waking")
-            streaming = await _ensure_streaming_session(name, label=label)
+            streaming = await _ensure_streaming_session(
+                name, label=label, requested_label=session,
+            )
             if not streaming:
                 raise HTTPException(503, f"Agent '{name}' session '{label}' could not be started")
 
@@ -14909,7 +14925,7 @@ npm run build</pre>
         wake_prompt = prompt or "Manual wake trigger"
         _log(f"api: waking agent {agent_name} with prompt: {wake_prompt[:80]}...")
 
-        ss = await _ensure_streaming_session(agent_name, label="main")
+        ss = await _ensure_streaming_session(agent_name, label="main", requested_label=label)
         if not ss:
             raise HTTPException(503, f"Failed to start streaming main session for '{agent_name}'")
         if _rebuild_enabled():
@@ -14942,7 +14958,7 @@ npm run build</pre>
         prefix = f"{agent_name}-"
         label = session_id[len(prefix):] if session_id and session_id.startswith(prefix) else "main"
         _check_session_label(agent_name, label)
-        ss = await _ensure_streaming_session(agent_name, label="main")
+        ss = await _ensure_streaming_session(agent_name, label="main", requested_label=label)
         if not ss:
             _log(f"scheduler: no streaming main session for {agent_name}, skipping wake")
             return False
