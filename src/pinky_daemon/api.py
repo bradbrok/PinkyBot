@@ -5347,17 +5347,47 @@ def create_api(
         ss._launch_snapshot = copy.deepcopy(_launch_fingerprint(agent))
         ss._launch_provider_snapshot = _effective_launch_model(agent)
 
-        # A cold start reaps a pre-existing tmux target as stale. Check before
-        # connect or replacement teardown, even if the sibling is sleeping.
-        target = getattr(ss, "_session_name", None)
-        if target:
-            for other_label, sibling in broker._streaming.get(agent_name, {}).items():
-                if other_label == label or getattr(sibling, "_session_name", None) != target:
-                    continue
-                ss._preserve_tmux_on_startup_cleanup = True
-                await _cleanup_startup_candidate(ss)
-                raise _TmuxLabelConflictError(label, target, other_label)
+        await _guard_tmux_target(agent_name, label, ss)
         return ss
+
+    def _tmux_siblings(name, label, target):
+        if not target:
+            return []
+        return [
+            (other_label, sibling)
+            for other_label, sibling in broker._streaming.get(name, {}).items()
+            if other_label != label and getattr(sibling, "_session_name", None) == target
+        ]
+
+    async def _guard_tmux_target(name, label, ss):
+        # A cold start reaps a pre-existing tmux target as stale. Main can
+        # reclaim it from a mapped or restored label, but never the reverse.
+        target = getattr(ss, "_session_name", None)
+        for other_label, sibling in _tmux_siblings(name, label, target):
+            if broker.get_streaming_session(name, other_label) is not sibling:
+                continue
+            _log("streaming-start: tmux label conflict " + json.dumps({
+                "agent": name,
+                "label": label,
+                "sibling": other_label,
+                "target": target,
+                "action": "retire" if label == "main" else "refuse",
+            }))
+            if label != "main":
+                await _cleanup_startup_candidate(ss, preserve_tmux=True)
+                raise _TmuxLabelConflictError(label, target, other_label)
+
+            # An empty label means "all" to unregister_streaming. Preserve
+            # unrelated entries, including a main undergoing class replacement.
+            if not other_label and len(broker._streaming[name]) > 1:
+                del broker._streaming[name][other_label]
+            else:
+                broker.unregister_streaming(name, label=other_label)
+            key = (name, other_label)
+            if _resume_owners.get(key) is sibling:
+                _resume_owners.pop(key)
+                _resume_epochs[key] = object()
+            await _cleanup_startup_candidate(sibling, preserve_tmux=True)
 
     async def _connect_prepared_session(ss):
         if (hold := _storage_hold_for(ss.agent_name)) and hold["held"]:
@@ -5669,7 +5699,9 @@ def create_api(
         async with _lifecycle(name), _label_scope(name, label):
             yield
 
-    async def _cleanup_startup_candidate(ss):
+    async def _cleanup_startup_candidate(ss, *, preserve_tmux=False):
+        if preserve_tmux:
+            ss._preserve_tmux_on_startup_cleanup = True
         prior_strict = getattr(ss, "_replacement_cleanup_strict", False)
         ss._replacement_cleanup_strict = True
         ss._recovery_retired = True
@@ -5688,7 +5720,9 @@ def create_api(
         current = broker._streaming.get(name, {}).get(label)
         if current is not None and current is not debt:
             raise HTTPException(409, "Cleanup owner superseded; startup refused")
-        await _cleanup_startup_candidate(debt)
+        # A failed launch may have lost its target before cleanup is retried.
+        siblings = _tmux_siblings(name, label, getattr(debt, "_session_name", None))
+        await _cleanup_startup_candidate(debt, preserve_tmux=bool(siblings))
         if _candidate_cleanup_debts.get(key) is debt:
             _candidate_cleanup_debts.pop(key)
 
