@@ -8678,6 +8678,30 @@ npm run build</pre>
         )
         return {"agent": name, "skills": [s.to_dict() for s in result], "count": len(result)}
 
+    # While a skills restart owns main it can briefly be unregistered. A
+    # second apply should wait for that restart, but skip an unrelated first boot.
+    _skill_restarts: set[str] = set()
+
+    async def _restart_for_skill_apply(name):
+        async with _session_scope(name, "main"):
+            hold = _storage_hold_for(name)
+            streaming = broker._get_streaming_session(name)
+            if streaming is None or (hold and hold["held"]):
+                return False, hold
+            guard = _get_streaming_restart_guard(name, streaming)
+            if not guard["restart_safe"]:
+                raise HTTPException(409, _guard_message("restart", guard))
+
+            _skill_restarts.add(name)
+            try:
+                await _disconnect_streaming_sessions_unchecked(name)
+                if _startup_fencing_enabled():
+                    await _settle_startup_debt(name, "main")
+                await _start_streaming_session_unchecked(name)
+                return True, hold
+            finally:
+                _skill_restarts.discard(name)
+
     @app.post("/agents/{name}/skills/apply")
     @_locked_agent
     async def apply_agent_skills(name: str):
@@ -8717,16 +8741,10 @@ npm run build</pre>
         # 5. Restart streaming session if one exists
         hold = _storage_hold_for(name)
         restarted = False
-        streaming = broker._get_streaming_session(name)
-        if streaming and not (hold and hold["held"]):
-            guard = _get_streaming_restart_guard(name, streaming)
-            if not guard["restart_safe"]:
-                raise HTTPException(409, _guard_message("restart", guard))
-
-            # Close and restart
-            await _disconnect_streaming_sessions(name)
-            await _start_streaming_session(name)
-            restarted = True
+        if not (hold and hold["held"]) and (
+            name in _skill_restarts or broker._get_streaming_session(name) is not None
+        ):
+            restarted, hold = await _restart_for_skill_apply(name)
 
         return {
             "applied": True,
