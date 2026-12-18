@@ -19,6 +19,7 @@ import functools
 import hashlib
 import hmac
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -5377,6 +5378,8 @@ def create_api(
                 ss._replacement_cleanup_strict = prior_strict
                 ss._startup_cleanup_owned = prior_owned
 
+    timeout_alerts = itertools.count(1)
+
     async def _connect_prepared_session_unchecked(ss):
         if (hold := _storage_hold_for(ss.agent_name)) and hold["held"]:
             raise _storage_hold_error(hold)
@@ -5443,6 +5446,8 @@ def create_api(
             # registered and was best-effort disconnected by the helper. Alert
             # the owner + audit, then propagate so callers (boot loop /
             # _ensure_streaming_session) surface the failure normally.
+            # Keep the original label for session identity and activity metadata.
+            display_label = repr(label)[1:-1]
             try:
                 activity.log(
                     agent_name=agent_name,
@@ -5454,7 +5459,10 @@ def create_api(
                     metadata={"label": label, "resume_id": resume_id or ""},
                 )
             except Exception as exc:
-                _log(f"streaming-start: failed to record timeout for {agent_name}/{label}: {exc}")
+                _log(
+                    f"streaming-start: failed to record timeout for {agent_name}/{display_label}: "
+                    f"{type(exc).__name__}"
+                )
             try:
                 peer = broker.get_streaming_session(agent_name, label)
                 if (
@@ -5463,18 +5471,29 @@ def create_api(
                     and peer.state == TransportSessionState.CONNECTED
                 ):
                     _log(
-                        f"streaming-start: cold-start timeout alert for {agent_name}/{label} "
+                        f"streaming-start: cold-start timeout alert for {agent_name}/{display_label} "
                         "not sent because the label is served by a live session"
                     )
                 elif agents.get_owner_notification_destinations():
+                    from datetime import datetime, timezone
+                    from zoneinfo import ZoneInfo
+
+                    try:
+                        zone = ZoneInfo(config.timezone)
+                    except (KeyError, TypeError, ValueError):
+                        zone = timezone.utc
+                    when = datetime.fromtimestamp(time.time(), zone)
+                    # The broker deduplicates identical sends. Separate incidents
+                    # can occur within one second when a transport probe expires.
                     await _watchdog_alert(
                         agent_name,
-                        f"WARNING: {agent_name}/{label} cold-start connect timed out. "
+                        f"WARNING: {agent_name}/{display_label} cold-start connect timed out "
+                        f"at {when:%Y-%m-%d %H:%M:%S %Z} (alert #{next(timeout_alerts)}). "
                         "Session not started.",
                     )
                 else:
                     _log(
-                        f"streaming-start: cold-start timeout alert for {agent_name}/{label} "
+                        f"streaming-start: cold-start timeout alert for {agent_name}/{display_label} "
                         "not sent because no owner notification destination is configured"
                     )
             except Exception as ae:
