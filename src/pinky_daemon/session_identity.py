@@ -5,6 +5,8 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from threading import Lock
 
+MAIN_SESSION_LABEL = "main"
+
 _LOGGER = logging.getLogger(__name__)
 _COLLISIONS_WARNED: set[str] = set()
 _COLLISION_LOCK = Lock()
@@ -18,7 +20,18 @@ def _warn_collision(session_id: str, owners: Collection[str]) -> None:
     _LOGGER.warning("Session ownership collision: id=%r agents=%s", session_id, ",".join(sorted(owners)))
 
 
-def session_id_for_agent(agent_name: str, label: str = "main") -> str:
+def is_main_session_label(label: str) -> bool:
+    """Labels are exact registry keys. Only an absent assignment defaults to main."""
+    return label == MAIN_SESSION_LABEL
+
+
+def unsupported_tmux_label(agent, label: str) -> bool:
+    """Both tmux runtimes have one pane per agent."""
+    transport = (getattr(agent, "transport", "") or "").strip()
+    return transport == "tmux" and not is_main_session_label(label)
+
+
+def session_id_for_agent(agent_name: str, label: str = MAIN_SESSION_LABEL) -> str:
     """Keep the established external identifier format."""
     return f"{agent_name}-{label}"
 

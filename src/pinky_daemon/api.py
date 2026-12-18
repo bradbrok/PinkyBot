@@ -182,7 +182,6 @@ from pinky_daemon.broker import (
     BrokerMessage,
     MessageBroker,
     log_tmux_label,
-    unsupported_tmux_label,
 )
 from pinky_daemon.codex_home import codex_home_for, per_agent_codex_home_enabled
 from pinky_daemon.context_window import resolve_context_window
@@ -252,10 +251,12 @@ from pinky_daemon.scheduler import AgentScheduler, read_rate_limit_status
 from pinky_daemon.scheduler import _log as _scheduler_log
 from pinky_daemon.session_identity import (
     SessionIdScope,
+    is_main_session_label,
     resolve_session_owner,
     session_id_for_agent,
     session_key_for_agent,
     session_ownership,
+    unsupported_tmux_label,
 )
 from pinky_daemon.session_store import SessionEventStore, SessionStore
 from pinky_daemon.session_watchdog import (
@@ -5098,13 +5099,15 @@ def create_api(
         """Freeze launch inputs and construct an unconnected candidate."""
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
             raise _storage_hold_error(hold)
+        from pinky_daemon.session_identity import is_main_session_label
         from pinky_daemon.streaming_session import (
             DEFAULT_STREAMING_ALLOWED_TOOLS,
             StreamingSessionConfig,
         )
 
         agent = agent_snapshot if agent_snapshot is not None else agents.get(agent_name)
-        _check_session_label(agent, label)
+        if not is_main_session_label(label):
+            _check_session_label(agent, label)
         if not agent or not agent.enabled:
             return None
 
@@ -5616,7 +5619,7 @@ def create_api(
             async with _session_scope(agent_name, label):
                 if (hold := _storage_hold_for(agent_name)) and hold["held"]:
                     raise _storage_hold_error(hold)
-                if label != "main":
+                if not is_main_session_label(label):
                     _check_session_label(agents.get(agent_name), label)
                 await _settle_startup_debt(agent_name, label)
                 return await _start_streaming_session_unchecked(
@@ -5884,7 +5887,7 @@ def create_api(
                 async with _session_scope(agent_name, label):
                     if (hold := _storage_hold_for(agent_name)) and hold["held"]:
                         raise _storage_hold_error(hold)
-                    if label != "main":
+                    if not is_main_session_label(label):
                         _check_session_label(agents.get(agent_name), label)
                     await _settle_startup_debt(agent_name, label)
                     ss = broker._streaming.get(agent_name, {}).get(label)
@@ -5917,7 +5920,7 @@ def create_api(
                     raise HTTPException(409, "Session transition still in progress")
                 await asyncio.sleep(_INBOUND_RECONNECT_POLL_SEC)
 
-        if label != "main":
+        if not is_main_session_label(label):
             _check_session_label(agents.get(agent_name), label)
         sessions = broker._streaming.get(agent_name, {})
         ss = sessions.get(label)
@@ -14900,8 +14903,10 @@ npm run build</pre>
             return False
         # Scheduler IDs include the complete agent name, which can contain hyphens.
         prefix = f"{agent_name}-"
-        if session_id and session_id.startswith(prefix) and session_id != prefix + "main":
-            _check_session_label(agents.get(agent_name), session_id[len(prefix):])
+        if session_id and session_id.startswith(prefix):
+            label = session_id[len(prefix):]
+            if not is_main_session_label(label):
+                _check_session_label(agents.get(agent_name), label)
         ss = await _ensure_streaming_session(agent_name, label="main")
         if not ss:
             _log(f"scheduler: no streaming main session for {agent_name}, skipping wake")
@@ -15396,7 +15401,7 @@ npm run build</pre>
         """Recovery callback: stop + reconnect a single stuck streaming session."""
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
             return False
-        if label != "main" and unsupported_tmux_label(agents.get(agent_name), label):
+        if unsupported_tmux_label(agents.get(agent_name), label):
             log_tmux_label(agent_name, label, "refuse")
             return False
         _log(f"watchdog: recovering {agent_name}/{label} — {reason}")
@@ -15851,7 +15856,7 @@ npm run build</pre>
                 if not isinstance(entry, dict) or not name:
                     continue
                 label = entry.get("label", "main")
-                if label != "main" and unsupported_tmux_label(agents.get(name), label):
+                if unsupported_tmux_label(agents.get(name), label):
                     log_tmux_label(name, label, "restore_main")
                     label = "main"
                 sessions[name] = str(label or "main")

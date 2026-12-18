@@ -30,6 +30,7 @@ from pinky_daemon.api_readiness import api_allows_submission
 from pinky_daemon.auth_relay import coordinator as _auth_relay
 from pinky_daemon.auth_relay import extract_auth_code
 from pinky_daemon.message_context_store import MessageContextStore
+from pinky_daemon.session_identity import is_main_session_label, unsupported_tmux_label
 from pinky_daemon.transport_state import SessionState
 
 # Bounded wait for an in-flight reconnect/restart to complete before we drop an
@@ -74,10 +75,6 @@ BUTTON_TAP_FIELDS = ("button_data", "button_message_id")
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
-
-
-def unsupported_tmux_label(agent, label: str) -> bool:
-    return label != "main" and (getattr(agent, "transport", "") or "").strip() == "tmux"
 
 
 def log_tmux_label(agent_name: str, label: str, action: str) -> None:
@@ -2108,7 +2105,7 @@ class MessageBroker:
     def _mapped_label(self, agent_name: str, chat_id: str, *, report=True) -> str | None:
         """Resolve the raw assignment before any fallback, including an empty label."""
         label = self._registry.get_channel_session(agent_name, chat_id) if chat_id else "main"
-        if label == "main":
+        if is_main_session_label(label):
             return label
 
         # A transport edit can leave the old tmux main serving this agent.
