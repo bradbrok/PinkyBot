@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from pinky_daemon import api, tmux_session
@@ -31,6 +32,8 @@ from tests.test_tmux_label_ownership import (
 )
 from tests.test_tmux_startup_dispatch import commands
 from tests.test_tmux_startup_dispatch import managed as managed
+from tests.test_transcript_report_before_register import _launch, _path, _pending, _post, _session
+from tests.test_transcript_report_before_register import rig as rig
 
 
 async def _switch_to_sdk(client, state, name):
@@ -161,6 +164,7 @@ async def test_retained_non_main_tmux_also_blocks_aliases(
     if entry == "broker":
         state.agents.set_channel_session("sample", "channel", label)
         assert state.broker.streaming_route_error("sample", "channel") == NOTICE
+        assert state.broker._get_streaming_session("sample", label=label) is None
     elif entry == "mapping":
         _assert_refused(await h.client.put(
             "/agents/sample/channel-sessions/channel", params={"session_label": label},
@@ -216,8 +220,8 @@ async def test_slack_failed_refusal_is_not_a_send(gateway, monkeypatch, capsys, 
 
 
 @pytest.mark.parametrize("runtime", ["claude_sdk", "codex_cli"])
-@pytest.mark.parametrize("label", ["notes", "main"])
-def test_boot_dispatch_after_label_migration(tmp_path, monkeypatch, capsys, runtime, label):
+@pytest.mark.parametrize("label,replay", [("notes", False), ("notes", True), ("main", False)])
+def test_boot_dispatch_after_label_migration(tmp_path, monkeypatch, capsys, runtime, label, replay):
     """The stored tmux handle names a pane. It cannot select the correct transcript."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -272,9 +276,21 @@ def test_boot_dispatch_after_label_migration(tmp_path, monkeypatch, capsys, runt
     ctrl.kill_session = AsyncMock(return_value=EMPTY)
     monkeypatch.setattr(tmux_session, "production_tmux_control", lambda *a, **kw: ctrl)
     monkeypatch.setattr(TmuxSession, "__init__", seed_transcripts)
+    replayed = []
+    if replay:
+        # Without an attached listener the approved backlog can cold-start
+        # main before the regular per-agent startup loop.
+        async def reconcile():
+            if not replayed:
+                replayed.append(await app.state.broker._ensure_session_callback("sample"))
+            return 0
+
+        monkeypatch.setattr(app.state.broker, "reconcile_approved_pending_messages", reconcile)
     capsys.readouterr()
     with TestClient(app):
         session = app.state.broker.get_streaming_session("sample")
+        if replay:
+            assert replayed == [session]
         assert session and session.state == SessionState.CONNECTED
         ctrl.new_session.assert_awaited_once()
         command = shlex.split(ctrl.new_session.await_args.kwargs["command"])
@@ -308,8 +324,6 @@ async def test_operator_cannot_target_retained_tmux_label(
         )
     elif entry == "stream":
         # Check the response before consuming an unbounded stream or resizing the pane.
-        from fastapi import HTTPException
-
         endpoint = next(r.endpoint for r in h.app.routes if r.path.endswith("/tmux/pane/stream"))
         try:
             result = await endpoint("sample", label="notes", cols=99, rows=42)
@@ -360,3 +374,16 @@ async def test_sdk_without_tmux_keeps_label_fallback(lifecycle_harness, monkeypa
     assert (await _try_label(h.app, h.client, "sample", "wake", "notes")).status_code == 200
     main.send.assert_awaited_once()
     assert "tmux label: " not in capsys.readouterr().err
+
+
+async def test_exact_transcript_report_never_binds_to_main(rig, monkeypatch):
+    main = _session(rig, monkeypatch)
+
+    def report():
+        path = _path(rig, filename="notes.jsonl")
+        assert _post(rig, path, label="notes").json()["held"] is True
+
+    await _launch(rig, monkeypatch, main, report)
+    main.bind.assert_not_called()
+    assert list(_pending(rig)) == [("worker", "notes")]
+    assert rig.broker.get_streaming_session("worker", "notes") is None

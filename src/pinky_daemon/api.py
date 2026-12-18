@@ -15867,7 +15867,7 @@ npm run build</pre>
     # Shared MCP server (started in on_startup if enabled)
     shared_mcp_manager: SharedMcpManager | None = None
 
-    def _restart_manifest_sessions() -> dict[str, str]:
+    def _restart_manifest_sessions(*, migrated: set[str] | None = None) -> dict[str, str]:
         """Return fresh, previously-live agent/label pairs for reconciliation.
 
         The manifest is written before shutdown disconnects transports.  Reading
@@ -15903,7 +15903,8 @@ npm run build</pre>
                     agents.get(name), label, broker._streaming.get(name, {}).values(),
                 ):
                     log_tmux_label(name, label, "restore_main")
-                    fresh_after_label_migration.add(name)
+                    if migrated is not None:
+                        migrated.add(name)
                     label = "main"
                 sessions[name] = str(label or "main")
             return sessions
@@ -15985,6 +15986,16 @@ npm run build</pre>
         from pinky_daemon.tmux_launch_env_startup import warn_state_directory
 
         warn_state_directory(_log)
+
+        # An inbound or approved backlog replay can launch main before the
+        # per-agent loop. Resolve migration intent before either can run.
+        migrated_at_boot: set[str] = set()
+        try:
+            restart_sessions = _restart_manifest_sessions(migrated=migrated_at_boot)
+        except Exception as exc:  # pragma: no cover - helper already guards
+            _log(f"startup: restart reconciler failed open ({exc})")
+            restart_sessions = {}
+        fresh_after_label_migration.update(migrated_at_boot)
 
         listener_readiness = app.state.api_readiness
         listener_readiness.start()
@@ -16200,13 +16211,6 @@ npm run build</pre>
         # `agent.auto_start` flag is preserved for compat (`/admin/auto-start`
         # endpoint still reports it) but does not control which agents come up.
         main_name_for_boot = agents.get_main_agent()
-        # Belt-and-suspenders around a fail-safe parser: reconciliation must
-        # never prevent the daemon from reaching its normal startup path.
-        try:
-            restart_sessions = _restart_manifest_sessions()
-        except Exception as exc:  # pragma: no cover - helper already guards
-            _log(f"startup: restart reconciler failed open ({exc})")
-            restart_sessions = {}
 
         # Start broker pollers and streaming sessions for all enabled agents.
         from pinky_daemon.pollers import (
@@ -16394,7 +16398,7 @@ npm run build</pre>
                 continue
 
             resume_id = (
-                "" if agent.name in fresh_after_label_migration
+                "" if agent.name in migrated_at_boot
                 else agents.get_streaming_session_id(agent.name, label=label)
             )
             boot_launches.append((agent.name, label, resume_id))
