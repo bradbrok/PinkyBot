@@ -64,6 +64,9 @@ async def startup(boot, tmp_path, monkeypatch):
         "sample", runtime="codex_cli", transport="tmux", working_dir=str(tmp_path / "sample"),
     )
     app.state.agents.set_main_agent("sample")
+    app.state.agents.set_token(
+        "sample", "slack", "fixture", settings={"account_id": "workspace"},
+    )
     app.state.agents.set_owner_notification_destinations([{
         "platform": "slack", "account_id": "workspace", "conversation_id": "inbox",
         "principal_id": "owner",
