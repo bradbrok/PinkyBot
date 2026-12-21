@@ -1,7 +1,7 @@
 {
   "schema": "pinky-model-roster/1",
-  "revision": 16,
-  "updated": "2026-12-13",
+  "revision": 17,
+  "updated": "2026-12-21",
   "models": [
     {
       "provider": "anthropic",
@@ -119,6 +119,25 @@
     },
     {
       "provider": "anthropic",
+      "model_id": "claude-opus-5-6",
+      "display_name": "Claude Opus 5.6",
+      "description": "Newest Opus (2026-12-21). Long-running agentic coding and knowledge work at $4/$20 per MTok with a 5% cache read; 1M context, 128K output; adaptive thinking, effort defaults to medium. Knowledge cutoff Oct 2026.",
+      "tier": "opus",
+      "context_window": 1000000,
+      "is_1m": true,
+      "pricing": {
+        "input": 4.0,
+        "output": 20.0,
+        "cached_input": 0.2,
+        "cache_write_5m": 5.0,
+        "cache_write_1h": 8.0
+      },
+      "supports_thinking": true,
+      "active": true,
+      "sort_order": 2
+    },
+    {
+      "provider": "anthropic",
       "model_id": "claude-opus-5-5",
       "display_name": "Claude Opus 5.5",
       "description": "Current Opus (2026-09-22). Built for long-running agentic coding and knowledge work at $4/$20 per MTok with a 5% cache read; 1M context, 128K output; adaptive thinking always on, effort defaults to medium. Knowledge cutoff Jun 2026.",
@@ -211,6 +230,25 @@
       "supports_thinking": true,
       "active": true,
       "sort_order": 10
+    },
+    {
+      "provider": "anthropic",
+      "model_id": "claude-sonnet-5-6",
+      "display_name": "Claude Sonnet 5.6",
+      "description": "Newest Sonnet (2026-12-21). Fast reasoning and coding at $2/$10 per MTok; 1M context, 128K output; adaptive thinking, effort defaults to medium. Knowledge cutoff Oct 2026.",
+      "tier": "sonnet",
+      "context_window": 1000000,
+      "is_1m": true,
+      "pricing": {
+        "input": 2.0,
+        "output": 10.0,
+        "cached_input": 0.1,
+        "cache_write_5m": 2.5,
+        "cache_write_1h": 4.0
+      },
+      "supports_thinking": true,
+      "active": true,
+      "sort_order": 14
     },
     {
       "provider": "anthropic",
