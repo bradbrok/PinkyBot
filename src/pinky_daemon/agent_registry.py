@@ -30,6 +30,7 @@ import re
 import secrets
 import shlex
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -613,6 +614,23 @@ TOOL_POLICY_HOOK_DEADLINE_SEC = 600
 TOOL_POLICY_HOOK_TIMEOUT_SEC = 660
 
 
+# Older versions stop every interactive start at a settings warning when
+# settings.json names a hook event they do not know.
+_INTERRUPT_HOOK_MIN_CLI = (2, 1, 335)
+
+
+def _claude_cli_has_interrupt_hook() -> bool:
+    """Ask the host CLI each time: it can change version under a running daemon."""
+    try:
+        version = subprocess.run(
+            ["claude", "--version"], capture_output=True, text=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    return bool(match) and tuple(map(int, match.groups())) >= _INTERRUPT_HOOK_MIN_CLI
+
+
 def _tool_policy_hook_source(agent_name: str) -> str:
     from pinky_daemon.tool_policy import STATIC_ALLOW_TOOLS, TIMEOUT_REASON, UNAVAILABLE_REASON
     from pinky_daemon.tool_policy_hook import HOOK_TEMPLATE
@@ -1192,7 +1210,7 @@ class AgentContext:
 def _tmux_wake_hook_source(agent_name: str) -> str:
     """Return the source for ``.claude/hook_tmux_wake.py``.
 
-    Fires on ``Stop`` (and ``PostCompact``, if wired). POSTs to
+    Fires on ``Stop`` and ``Interrupt`` (and ``PostCompact``, if wired). POSTs to
     ``/agents/{name}/transport/wake`` so the TmuxSession's transcript
     tailer wakes immediately rather than waiting for the next poll tick.
     HMAC-signed identically to ``hook_idle.py``. No-op for non-tmux
@@ -1208,7 +1226,8 @@ def _tmux_wake_hook_source(agent_name: str) -> str:
 Notifies the daemon that the model turn has ended so the response
 tailer can read up-to-EOF on the transcript file without waiting for
 the fallback poll. No-op for non-tmux runtimes (daemon returns 200
-session: None).
+session: None). Also passes on the model and context window size that
+Claude Code 2.1.345+ reports, and nothing else from the payload.
 """
 import hashlib, hmac, base64, time, urllib.request, json, os, sys
 
@@ -1229,14 +1248,24 @@ payload = f"{{agent}}\\nPOST\\n{{path}}\\n{{ts}}".encode()
 digest = hmac.new(secret.encode(), payload, hashlib.sha256).digest()
 sig = base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
+body = {{
+    "event": "stop_hook_summary",
+    "session_id": payload_in.get("session_id", ""),
+    "agent_id": payload_in.get("agent_id", ""),
+    "agent_type": payload_in.get("agent_type", ""),
+}}
+if payload_in.get("hook_event_name") == "Interrupt":
+    body["event"] = "interrupt"
+    body["prompt_id"] = payload_in.get("prompt_id", "")
+window = payload_in.get("context_window")
+if payload_in.get("model"):
+    body["model"] = payload_in["model"]
+if isinstance(window, dict) and window.get("context_window_size"):
+    body["context_window_size"] = window["context_window_size"]
+
 req = urllib.request.Request(
     os.environ.get("PINKY_DAEMON_URL", "http://localhost:8888").rstrip("/") + path,
-    data=json.dumps({{
-        "event": "stop_hook_summary",
-        "session_id": payload_in.get("session_id", ""),
-        "agent_id": payload_in.get("agent_id", ""),
-        "agent_type": payload_in.get("agent_type", ""),
-    }}).encode(),
+    data=json.dumps(body).encode(),
     method="POST",
 )
 req.add_header("Content-Type", "application/json")
@@ -2713,12 +2742,17 @@ class AgentRegistry:
 
     # ── Workspace Init ─────────────────────────────────────
 
-    def ensure_workspace_hooks(self, agent_name: str, *, model: str | None = None) -> None:
+    def ensure_workspace_hooks(
+        self, agent_name: str, *, model: str | None = None, interrupt_hook: bool = False,
+    ) -> None:
         """Re-run hook setup for an existing agent's workspace.
 
         Idempotent. Use to install new hooks (e.g. ``hook_verify_effort.py``
         from #429) on agents whose workspace pre-dates them, without nuking
         any user customizations to existing scripts.
+
+        ``interrupt_hook`` asks for the Interrupt hook; it is wired only for a
+        Claude agent run by a host CLI that knows the event, else removed.
         """
         agent_name = _validate_agent_name(agent_name)
         agent = self.get_committed(agent_name)
@@ -2732,6 +2766,12 @@ class AgentRegistry:
                 work_dir, agent_name,
                 model=(agent.provider_model or agent.model) if model is None else model,
                 runtime=agent.runtime,
+                interrupt_hook=(
+                    interrupt_hook
+                    and agent.runtime == "claude_sdk"
+                    and (agent.isolation_mode or "local") == "local"
+                    and _claude_cli_has_interrupt_hook()
+                ),
             )
         except Exception as e:  # pragma: no cover — defensive
             _log(f"agent_registry: ensure_workspace_hooks({agent_name}) failed: {e}")
@@ -2806,6 +2846,7 @@ class AgentRegistry:
     @staticmethod
     def _setup_hooks(
         work_dir: Path, agent_name: str, *, model: str = "", runtime: str = "claude_sdk",
+        interrupt_hook: bool = False,
     ) -> None:
         """Generate Claude Code hooks for agent working/idle status reporting
         and (since #429) effort-drift verification.
@@ -3024,6 +3065,7 @@ except Exception as exc:
             agent_name=agent_name,
             model=model,
             runtime=runtime,
+            interrupt_hook=interrupt_hook,
         )
 
     @staticmethod
@@ -3043,6 +3085,7 @@ except Exception as exc:
         agent_name: str,
         model: str = "",
         runtime: str = "claude_sdk",
+        interrupt_hook: bool = False,
     ) -> None:
         """Idempotently ensure settings.json has all PinkyBot hooks wired up.
 
@@ -3123,8 +3166,12 @@ except Exception as exc:
                         {
                             "matcher": ".*",
                             "hooks": [
+                                # The shell already turns a script failure into
+                                # exit 2; onFailure also covers a hook that Claude
+                                # Code times out or cannot start.
                                 {"type": "command", "command": policy_cmd,
-                                 "timeout": TOOL_POLICY_HOOK_TIMEOUT_SEC},
+                                 "timeout": TOOL_POLICY_HOOK_TIMEOUT_SEC,
+                                 "onFailure": "block"},
                                 {"type": "command", "command": working_cmd},
                                 {"type": "command", "command": verify_cmd},
                                 # Task #93: tool-use start (no-op for non-tmux).
@@ -3185,6 +3232,11 @@ except Exception as exc:
                     ],
                 }
             }
+            if interrupt_hook:
+                AgentRegistry._merge_hook_into_event(
+                    settings["hooks"], "Interrupt",
+                    needle=str(tmux_wake_path), command=tmux_wake_cmd,
+                )
             sync_compaction_window(settings, model=model, runtime=runtime)
             replace_agent_text(
                 agent_name,
@@ -3263,6 +3315,16 @@ except Exception as exc:
             command=tmux_wake_cmd,
         )
 
+        # An interrupted turn fires Interrupt instead of Stop; same script.
+        if interrupt_hook:
+            changed |= AgentRegistry._merge_hook_into_event(
+                hooks, "Interrupt",
+                needle=str(tmux_wake_path),
+                command=tmux_wake_cmd,
+            )
+        else:
+            changed |= AgentRegistry._remove_managed_hook(hooks, "Interrupt", tmux_wake_cmd)
+
         # tmux_session_start hook → SessionStart bucket
         changed |= AgentRegistry._merge_hook_into_event(
             hooks, "SessionStart",
@@ -3294,7 +3356,7 @@ except Exception as exc:
 
         changed |= AgentRegistry._merge_hook_into_event(
             hooks, "PreToolUse", needle=str(policy_path), command=policy_cmd,
-            timeout=TOOL_POLICY_HOOK_TIMEOUT_SEC,
+            timeout=TOOL_POLICY_HOOK_TIMEOUT_SEC, on_failure="block",
         )
 
         if changed:
@@ -3310,8 +3372,34 @@ except Exception as exc:
             )
 
     @staticmethod
+    def _remove_managed_hook(hooks: dict, event: str, command: str) -> bool:
+        """Drop our own entries for ``event``, and the event name once it is empty."""
+        buckets = hooks.get(event)
+        if not isinstance(buckets, list):
+            return False
+        kept = []
+        for bucket in buckets:
+            entries = bucket.get("hooks") if isinstance(bucket, dict) else None
+            if isinstance(entries, list):
+                others = [h for h in entries
+                          if not (isinstance(h, dict) and h.get("command") == command)]
+                if len(others) != len(entries):
+                    if not others:
+                        continue
+                    bucket = {**bucket, "hooks": others}
+            kept.append(bucket)
+        if kept == buckets:
+            return False
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+        return True
+
+    @staticmethod
     def _merge_hook_into_event(
         hooks: dict, event: str, *, needle: str, command: str, timeout: int | None = None,
+        on_failure: str | None = None,
     ) -> bool:
         """Repair fixed-form managed hooks and coalesce copies around a match-all matcher.
 
@@ -3350,6 +3438,8 @@ except Exception as exc:
             wanted = {"type": "command", "command": command}
             if timeout is not None:
                 wanted["timeout"] = timeout
+            if on_failure is not None:
+                wanted["onFailure"] = on_failure
             if all(hook.get(key) == value for key, value in wanted.items()):
                 return False
             hook.update(wanted)

@@ -1269,6 +1269,13 @@ def create_server(
                 model = ctx.get("model", "")
                 model_str = f" [{model}]" if model else ""
                 parts.append(f"Context: {pct:.1f}% ({total:,}/{max_t:,} tokens){model_str}")
+                reported_model = ctx.get("reported_model", "")
+                reported_window = ctx.get("reported_context_window", 0)
+                if reported_model or reported_window:
+                    parts.append(
+                        f"  Claude Code reports: model {reported_model or 'unknown'} | "
+                        f"window {reported_window:,} tokens"
+                    )
                 categories = ctx.get("categories", [])
                 if categories:
                     parts.append("  Breakdown: " + " | ".join(

@@ -131,7 +131,7 @@ async def test_api_preparation_passes_the_resolved_model_to_settings(tmp_path, r
     preparation.body = preparation.body[:boundaries[0] + 1]
     await bind_function(preparation, dependencies)("sample")
     assert provider_reads == [agent]
-    assert received == [("sample", {"model": resolved})]
+    assert received == [("sample", {"model": resolved, "interrupt_hook": False})]
     construct.assert_not_called()
 
 

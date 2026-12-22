@@ -44,6 +44,7 @@ def _pre_update_db(tmp_path, fixture_name):
 
 def _raw_window(model):
     session = object.__new__(TmuxSession)
+    session._harness_report = ("", "", 0)
     session._config = SimpleNamespace(model=model)
     return session._raw_max_tokens_for_model()
 

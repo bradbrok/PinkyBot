@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from pinky_daemon.isolated_files import open_owned_transcript
-from pinky_daemon.turn_response import TurnResponse
+from pinky_daemon.turn_response import INTERRUPTED, TurnResponse
 
 
 def _log(msg: str) -> None:
@@ -126,13 +126,33 @@ _MAX_READ_CHUNK_BYTES = 10 * 1024 * 1024
 # ──────────────────────────────────────────────────────────────────────────
 
 
+def _is_interrupt_row(entry: dict) -> bool:
+    """True for the row Claude Code writes when the main turn is interrupted.
+
+    A prompt that merely quotes the marker carries an ``origin`` or plain text.
+    """
+    if entry.get("type") != "user" or entry.get("isSidechain") or entry.get("origin"):
+        return False
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("text") in (
+            "[Request interrupted by user]", "[Request interrupted by user for tool use]",
+        )
+    )
+
+
 class _TurnBuffer:
     """In-progress accumulator for one conversational turn.
 
     Fed one transcript entry at a time. ``feed`` returns True iff the
-    entry was a ``stop_hook_summary`` (i.e. the turn is now complete and
-    the caller should ``drain()``). Otherwise the entry is either
-    accumulated (assistant) or ignored (everything else).
+    entry was a ``stop_hook_summary`` or, with ``close_on_interrupt``, the
+    interrupt row of an open turn (i.e. the turn is now over and the caller
+    should ``drain()``). Otherwise the entry is either accumulated
+    (assistant) or ignored (everything else).
 
     Drain resets the buffer for the next turn.
     """
@@ -153,6 +173,10 @@ class _TurnBuffer:
         # mid-turn context surfacing. Never reset by drain(): callers
         # compare before/after values, not absolutes.
         self._usage_seq: int = 0
+        self.close_on_interrupt: bool = True
+        self._interrupted: bool = False
+        # ``promptId`` of the prompt whose turn has not ended yet.
+        self.open_prompt_id: str = ""
 
     def feed(self, entry: dict) -> bool:
         """Process one transcript entry. Return True iff this closes a turn."""
@@ -169,6 +193,13 @@ class _TurnBuffer:
         if etype == "system" and entry.get("subtype") == "stop_hook_summary":
             self._turn_ended_at = ts
             return True
+        if _is_interrupt_row(entry):
+            self._interrupted = self.close_on_interrupt and bool(
+                self.open_prompt_id or not self.is_empty
+            )
+            return self._interrupted
+        if etype == "user" and not entry.get("isSidechain"):
+            self.open_prompt_id = entry.get("promptId") or ""
         # user / attachment / queue-operation / ai-title / last-prompt — ignore.
         # These either don't carry response data (queue-op, ai-title) or are
         # inputs we don't echo back through the response callback.
@@ -225,7 +256,10 @@ class _TurnBuffer:
             self._last_model = model
 
     def drain(self, prevented_continuation: bool = False) -> TurnResponse:
-        """Snapshot + reset for the next turn."""
+        """Snapshot + reset for the next turn.
+
+        An interrupted turn has no reply: its partial content is dropped.
+        """
         duration_ms = 0
         if self._turn_started_at is not None and self._turn_ended_at is not None:
             duration_ms = max(0, int((self._turn_ended_at - self._turn_started_at) * 1000))
@@ -241,6 +275,8 @@ class _TurnBuffer:
             duration_ms=duration_ms,
             assistant_entry_count=self._assistant_count,
         )
+        if self._interrupted:
+            resp = TurnResponse(stop_reason=INTERRUPTED)
 
         self._text_blocks.clear()
         self._thinking_blocks.clear()
@@ -251,8 +287,15 @@ class _TurnBuffer:
         self._assistant_count = 0
         self._turn_started_at = None
         self._turn_ended_at = None
+        self._interrupted = False
+        self.open_prompt_id = ""
 
         return resp
+
+    @property
+    def interrupted(self) -> bool:
+        """True iff the entry that just closed the turn was its interrupt row."""
+        return self._interrupted
 
     @property
     def usage_seq(self) -> int:
@@ -471,6 +514,14 @@ class TmuxTranscriptTailer:
         the new offset.
         """
         self._offset = max(0, offset)
+
+    @property
+    def open_prompt_id(self) -> str:
+        """``promptId`` of the prompt whose turn is still open ("" if none)."""
+        return self._buffer.open_prompt_id
+
+    def set_close_on_interrupt(self, enabled: bool) -> None:
+        self._buffer.close_on_interrupt = enabled
 
     def set_owned_projects(self, projects: frozenset[Path]) -> None:
         self._owned_projects = projects
@@ -954,7 +1005,7 @@ class TmuxTranscriptTailer:
                             f"({type(e).__name__}: {e}); continuing"
                         )
 
-                if closes_turn and not self._buffer.is_empty:
+                if closes_turn and (self._buffer.interrupted or not self._buffer.is_empty):
                     response = self._buffer.drain(prevented_continuation=prevented)
                     self._active = False
                     self._stats["turns_fired"] += 1
