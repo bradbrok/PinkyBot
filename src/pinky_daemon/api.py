@@ -4197,9 +4197,7 @@ def create_api(
                 agent_name, skills, agent_registry=reader, stored=agent.disallowed_tools,
             )
 
-    def _refresh_streaming_launch_config(
-        agent_name: str, ss, *, live_model: str | None = None,
-    ) -> None:
+    def _refresh_streaming_launch_config(agent_name: str, ss) -> None:
         """Refresh process-launch settings on a retained session object.
 
         Reconnect paths reuse the object in ``broker._streaming``.  Without
@@ -4211,9 +4209,6 @@ def create_api(
             raise RuntimeError(f"Agent '{agent_name}' is missing or disabled")
 
         provider_url, provider_key, model = _effective_launch_model(agent)
-        if live_model is not None:
-            # Match the live control even when a provider supplies a default model.
-            model = live_model
         effort = agent.thinking_effort or "medium"
         if ss._config.model != model:
             ss._reported_context_max_tokens = 0
@@ -5777,16 +5772,6 @@ def create_api(
         if hasattr(ss, "_pending_resume_handle_update"):
             ss._pending_resume_handle_update = ""
 
-    def _streaming_session_busy(old):
-        queue = getattr(old, "_message_queue", None)
-        busy = (old.state in {TransportSessionState.BOOTING, TransportSessionState.RECONNECTING}
-                or getattr(old, "_processing", False) or getattr(old, "_inflight", None)
-                or getattr(old, "_pending_chats", None)
-                or getattr(old, "_inflight_metas", None)
-                or getattr(old, "_inflight_turn", None)
-                or (queue is not None and not queue.empty()))
-        return bool(busy)
-
     async def _replace_session_locked(name, label, old, *, reason, implicit=False, launch_agent=None, updates=None):
         if (hold := _storage_hold_for(name)) and hold["held"]:
             raise _storage_hold_error(hold)
@@ -5795,11 +5780,16 @@ def create_api(
             raise HTTPException(409, "Agent missing or disabled")
         _check_session_label(name, label, agent=launch_agent if launch_agent is not None else agent)
         _expected_session_class(agent)
-        if implicit and (
-            _streaming_session_busy(old)
-            or not _get_streaming_restart_guard(name, old)["restart_safe"]
-        ):
-            raise HTTPException(409, "Session replacement must wait for a safe idle boundary")
+        if implicit:
+            queue = getattr(old, "_message_queue", None)
+            busy = (old.state in {TransportSessionState.BOOTING, TransportSessionState.RECONNECTING}
+                    or getattr(old, "_processing", False) or getattr(old, "_inflight", None)
+                    or getattr(old, "_pending_chats", None)
+                    or getattr(old, "_inflight_metas", None)
+                    or getattr(old, "_inflight_turn", None)
+                    or (queue is not None and not queue.empty()))
+            if busy or not _get_streaming_restart_guard(name, old)["restart_safe"]:
+                raise HTTPException(409, "Session replacement must wait for a safe idle boundary")
         await _settle_startup_debt(name, label)
         original_fingerprint = copy.deepcopy(_launch_fingerprint(agent))
         candidate = await _prepare_streaming_session(name, label=label, agent_snapshot=launch_agent)
@@ -13489,9 +13479,12 @@ npm run build</pre>
     async def set_streaming_model(name: str, req: SetModelRequest):
         """Change the model on a running streaming session.
 
-        Validate live switches on the running transport before saving. A change
-        to the fallback flag requires a resume. Only a fresh SDK window needs
-        the saved-context guard.
+        SDK sessions: if the context window class changes (200k ↔ 1M) the
+        session is saved + restarted, else hot-swapped via the SDK's
+        ``set_model`` control. Tmux sessions have no ``_client`` — they
+        hot-swap by typing the interactive ``/model`` into the REPL (the
+        CLI renegotiates the window itself, so no restart is forced);
+        ``applied`` in the response reports how far the change got.
         """
         hold = _storage_hold_for(name)
         if hold and hold["held"]:
@@ -13522,77 +13515,32 @@ npm run build</pre>
                     )
                 return {"updated": True, "agent": name, "model": req.model,
                         "restarted": True, "applied": "restarted"}
-        # Use the same lifecycle and label ordering as inbound delivery. The
-        # transport lock also covers direct sends that bypass the API.
-        async with _session_scope(name, "main"):
-            ss = broker._get_streaming_session(name)
-            if not ss:
-                raise HTTPException(404, f"No streaming session for '{name}'")
-            async with getattr(ss, "_model_switch_lock", contextlib.nullcontext()):
-                return await _change_session_model(name, ss, req)
-
-    async def _finish_live_model_change(name, ss, model, applied):
-        """Persist an accepted or deferred model and resume only if its flag changed."""
-        agents.register(name, model=model)
-        result = {"updated": True, "agent": name, "model": model,
-                  "restarted": False, "applied": applied}
-        launched = getattr(ss, "_launched_fallback_model", None)
-        if applied != "live" or launched is None:
-            return result
-
-        from pinky_daemon.fallback_model import resolve_fallback_model
-
-        agent = agents.get(name)
-        url, key, _ = _effective_launch_model(agent)
-        fallback = resolve_fallback_model(
-            agent.fallback_model, model, runtime=_resolved_runtime(agent),
-            provider_url=url, provider_key=key,
-        )
-        if fallback == launched:
-            return result
-
-        # apply_model_live releases the REPL lock after the CLI replies. A
-        # queued paste may already own it. Never interrupt a turn that won.
-        async with getattr(ss, "_repl_control_lock", contextlib.nullcontext()):
-            if (_streaming_session_busy(ss) or getattr(ss, "_inflight_tool_calls", None)
-                    or getattr(ss, "_scheduler_pending_turns", None)):
-                return {**result, "applied": "pending_restart"}
-            try:
-                await _restart_compatible(
-                    name, ss, reason="model_change",
-                    configure=lambda: _refresh_streaming_launch_config(name, ss, live_model=model),
-                )
-            except Exception as exc:
-                if not _startup_fencing_enabled():
-                    broker.unregister_streaming(name)
-                raise HTTPException(500, f"Failed to restart: {exc}") from exc
-
-        return {**result, "restarted": True, "applied": "restarted",
-                "restart_reason": "fallback_change"}
-
-    async def _change_session_model(name, ss, req):
+        ss = broker._get_streaming_session(name)
+        if not ss:
+            raise HTTPException(404, f"No streaming session for '{name}'")
         client = getattr(ss, "_client", None)
-        launched = getattr(ss, "_launched_fallback_model", None)
-        if launched is not None and ss.state == TransportSessionState.CONNECTED:
-            if not req.model.strip():
-                raise HTTPException(400, "Model cannot be blank")
-            agent = agents.get(name)
-            if not agent or not agent.enabled:
-                raise HTTPException(409, "Agent missing or disabled")
 
+        # Tmux path — interactive /model, no client, no forced restart.
         apply_model_live = getattr(ss, "apply_model_live", None)
         if client is None and callable(apply_model_live):
             applied = await apply_model_live(req.model)
             if applied == "rejected":
-                raise HTTPException(400, f"Model '{req.model}' rejected by the CLI")
-            return await _finish_live_model_change(name, ss, req.model, applied)
+                raise HTTPException(
+                    400, f"Model '{req.model}' rejected by the CLI"
+                )
+            # Persist only after the session accepted the change (config
+            # updated → relaunches use --model <new>).
+            agents.register(name, model=req.model)
+            return {
+                "updated": True,
+                "agent": name,
+                "model": req.model,
+                "restarted": False,
+                "applied": applied,
+            }
 
         if ss.state != TransportSessionState.CONNECTED or not client:
             raise HTTPException(409, f"Streaming session for '{name}' not connected")
-
-        if _streaming_session_busy(ss):
-            ss._config.model = req.model
-            return await _finish_live_model_change(name, ss, req.model, "pending_restart")
 
         # Check if context window would change
         old_max = 0
@@ -13611,13 +13559,6 @@ npm run build</pre>
             old_is_1m = is_1m_model(ss._config.model or "")
 
         needs_restart = new_is_1m != old_is_1m
-        if launched is not None and old_is_1m and not new_is_1m:
-            # Absence from the 1M list alone does not prove a smaller window.
-            # Let the SDK reject an unknown ID before saving or restarting.
-            base = runtime_model_catalog.strip_tier(req.model)
-            needs_restart = (
-                base in {"haiku", "opus", "sonnet"} or agents.get_model(base) is not None
-            )
 
         if needs_restart:
             # Context window changes — need full restart
@@ -13682,11 +13623,10 @@ npm run build</pre>
             except Exception as e:
                 raise HTTPException(500, f"Failed to set model: {e}")
 
-            # Keep automatic reconnects on the model accepted by the SDK.
-            if ss._config.model != req.model:
-                ss._reported_context_max_tokens = 0
-                ss._config.model = req.model
-            return await _finish_live_model_change(name, ss, req.model, "live")
+            # Persist only after the live session actually switched
+            agents.register(name, model=req.model)
+            return {"updated": True, "agent": name, "model": req.model,
+                    "restarted": False, "applied": "live"}
 
     @app.post("/agents/{name}/streaming/compact")
     async def compact_streaming_session(name: str):

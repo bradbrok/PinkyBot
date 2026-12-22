@@ -4952,7 +4952,6 @@ class TmuxSession(TransportReplacementMixin):
             self._config.fallback_model, self._config.model, runtime=self._config.runtime,
             provider_url=self._config.provider_url, provider_key=self._config.provider_key,
         )
-        self._launched_fallback_model = fallback_model
         if fallback_model:
             parts.extend(["--fallback-model", fallback_model])
         # Thinking effort (#151). tmux historically never passed --effort, so a
@@ -5705,7 +5704,6 @@ class TmuxSession(TransportReplacementMixin):
         scheduler_serialized: bool = False,
     ) -> bool:
         """Apply external-send side effects and enqueue one pane turn."""
-        await self._wait_for_model_switch()
         if self.state != SessionState.CONNECTED:
             _log(
                 f"tmux[{self.agent_name}]: not connected (state={self.state.value}), "

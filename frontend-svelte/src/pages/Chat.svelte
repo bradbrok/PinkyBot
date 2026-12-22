@@ -1094,12 +1094,7 @@
         try {
             const result = await api('POST', `/agents/${activeAgent}/streaming/model`, { model: selectedModel });
             if (result.restarted) {
-                const detail = result.restart_reason === 'fallback_change'
-                    ? 'session restarted to update the fallback model'
-                    : `session restarted for new context window (${result.old_turns} turns saved)`;
-                addLocalMessage({
-                    role: 'system', content: `Model changed to ${selectedModel} \u2014 ${detail}`,
-                });
+                addLocalMessage({ role: 'system', content: `Model changed to ${selectedModel} \u2014 session restarted for new context window (${result.old_turns} turns saved)` });
                 await refreshChat();
                 await refreshSessions();
             } else if (result.applied === 'pending_restart') {
@@ -1107,14 +1102,7 @@
             } else {
                 addLocalMessage({ role: 'system', content: `Model switched to ${selectedModel} (mid-session, no restart needed)` });
             }
-        } catch (error) {
-            // Only a missing session needs the settings-only route. A live
-            // rejection must leave the saved model untouched.
-            if (!error.message.startsWith('404:')) {
-                toast(`Failed to update model: ${error.message}`, 'error');
-                savingModel = false;
-                return;
-            }
+        } catch {
             try {
                 await api('PUT', `/agents/${activeAgent}`, { model: selectedModel });
                 addLocalMessage({ role: 'system', content: `Model set to ${selectedModel} (takes effect on next session)` });
