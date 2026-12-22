@@ -542,6 +542,8 @@
   },
   "agents": {
     "title": "Agents",
+    "login_expires": "Claude login expires",
+    "login_expired": "Claude login expired",
     "new_agent": "New Agent",
     "no_agents": "No agents registered. Create one above.",
     "configure": "Configure",

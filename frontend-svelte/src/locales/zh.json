@@ -542,6 +542,8 @@
   },
   "agents": {
     "title": "智能体",
+    "login_expires": "Claude 登录到期时间",
+    "login_expired": "Claude 登录已过期",
     "new_agent": "新建智能体",
     "no_agents": "暂无已注册的智能体，请在上方创建。",
     "configure": "配置",
