@@ -35,7 +35,9 @@ export async function api(method, path, body, { keepalive = false } = {}) {
             window.location.href = authRedirectTarget(payload);
         }
         const detail = payload ? (payload.detail || JSON.stringify(payload)) : raw;
-        throw new Error(`${resp.status}: ${detail}`);
+        const error = new Error(`${resp.status}: ${detail}`);
+        error.status = resp.status;
+        throw error;
     }
     return resp.json();
 }

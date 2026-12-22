@@ -7,6 +7,7 @@
     import ChatInput from '../components/ChatInput.svelte';
     import TmuxPaneModal from '../components/TmuxPaneModal.svelte';
     import { api, sse } from '../lib/api.js';
+    import { saveChatModel } from '../lib/chatModel.js';
     import { toast } from '../lib/stores.js';
     import {
         parseBrokerMessage, groupByAgent, sortMessages,
@@ -139,6 +140,7 @@
     let newSessionNameEl;
     let newSessionError = '';
     let selectedModel = '';
+    let lastSavedModel = '';
     let selectedEffort = 'medium';
     let contextNudgePct = 80;
     let softNudgePct = 35;
@@ -598,7 +600,8 @@
         try {
             const agentData = await api('GET', `/agents/${agentName}`);
             if (requestSeq !== chatRefreshSeq || sessionId !== activeSession) return;
-            if (agentData.model && !selectedModel) selectedModel = agentData.model;
+            lastSavedModel = agentData.model ?? '';
+            if (!selectedModel && !savingModel) selectedModel = lastSavedModel;
             // Don't clobber the dropdown while a save is in flight — the
             // session-level GET below refines this with the effective value.
             if (agentData.thinking_effort && !savingEffort) selectedEffort = agentData.thinking_effort;
@@ -853,6 +856,8 @@
         const switchSeq = ++sessionSwitchSeq;
         activeSession = id;
         activeAgent = agentName || null;
+        savingModel = false;
+        lastSavedModel = agentsList.find(a => a.name === activeAgent)?.model ?? '';
         selectedModel = '';
         if (!applyCachedSessionState(id)) {
             persistedMessages = [];
@@ -1088,29 +1093,31 @@
         archiving = false;
     }
 
-    async function saveModel() {
-        if (!activeAgent || !selectedModel) return;
+    async function saveModel(event) {
+        const model = event.currentTarget.value;
+        if (!activeAgent || !model || savingModel) return;
+        const switchSeq = sessionSwitchSeq;
+        const isCurrent = () => switchSeq === sessionSwitchSeq;
         savingModel = true;
         try {
-            const result = await api('POST', `/agents/${activeAgent}/streaming/model`, { model: selectedModel });
+            const result = await saveChatModel({
+                api, agent: activeAgent, model, isCurrent,
+                getLastSavedModel: () => lastSavedModel,
+            });
+            if (!isCurrent() || !result) return;
+            if (result.error) {
+                lastSavedModel = selectedModel = result.model;
+                toast(result.error, 'error');
+                return;
+            }
+            addLocalMessage({ role: 'system', content: result.message });
             if (result.restarted) {
-                addLocalMessage({ role: 'system', content: `Model changed to ${selectedModel} \u2014 session restarted for new context window (${result.old_turns} turns saved)` });
                 await refreshChat();
-                await refreshSessions();
-            } else if (result.applied === 'pending_restart') {
-                addLocalMessage({ role: 'system', content: `Model set to ${selectedModel} \u2014 session busy, applies on next restart` });
-            } else {
-                addLocalMessage({ role: 'system', content: `Model switched to ${selectedModel} (mid-session, no restart needed)` });
+                if (isCurrent()) await refreshSessions();
             }
-        } catch {
-            try {
-                await api('PUT', `/agents/${activeAgent}`, { model: selectedModel });
-                addLocalMessage({ role: 'system', content: `Model set to ${selectedModel} (takes effect on next session)` });
-            } catch (e) {
-                toast(`Failed to update model: ${e.message}`, 'error');
-            }
+        } finally {
+            if (isCurrent()) savingModel = false;
         }
-        savingModel = false;
     }
 
     async function saveNudge() {
@@ -1346,6 +1353,7 @@
     });
 
     onDestroy(() => {
+        sessionSwitchSeq += 1;
         clearInterval(refreshInterval);
         stopChatPolling();
         stopActivityPolling();
