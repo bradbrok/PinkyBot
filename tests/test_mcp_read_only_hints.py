@@ -1,7 +1,6 @@
 """Read-only MCP annotations and concurrency at the tool and store boundaries."""
 
 import asyncio
-import inspect
 import io
 import json
 import threading
@@ -161,7 +160,7 @@ def test_concurrent_memory_reads_share_one_cold_store(tmp_path, monkeypatch):
         return pool.get_store(agent)
 
     server = memory.create_server(store_factory=factory)
-    callbacks = {t.name: inspect.unwrap(t.fn) for t in server._tool_manager.list_tools()}
+    callbacks = {t.name: t.fn for t in server._tool_manager.list_tools()}
 
     def read(name):
         token = shared_mcp._current_agent.set("fixture")
@@ -173,7 +172,7 @@ def test_concurrent_memory_reads_share_one_cold_store(tmp_path, monkeypatch):
         finally:
             shared_mcp._current_agent.reset(token)
 
-    # Race all nine bodies at the factory independently of the server concurrency limit.
+    # Exercise the sync callbacks concurrently even when the SDK runs them inline.
     try:
         with ThreadPoolExecutor(max_workers=len(MEMORY_READS)) as workers:
             first = dict(workers.map(read, MEMORY_READS))

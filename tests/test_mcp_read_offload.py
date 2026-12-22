@@ -8,23 +8,20 @@ import threading
 from unittest.mock import Mock
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 from pinky_daemon import shared_mcp
 from pinky_daemon.isolated_policy import ALL_TOOL_GATES
 from pinky_memory import server as memory
-from pinky_memory.store import ReflectionStore
-from pinky_memory.types import Reflection
 from pinky_outreach import server as outreach
 from pinky_self import server as self_server
-from tests.test_mcp_read_only_hints import MEMORY_READS
 
 
-@pytest.mark.parametrize("module", [self_server, memory, outreach])
+@pytest.mark.parametrize("module", [self_server, outreach])
 async def test_registration_changes_only_sync_read_dispatch(module, monkeypatch):
     monkeypatch.setattr(outreach, "TelegramAdapter", Mock())
     options = {
         self_server: dict(tool_gates=ALL_TOOL_GATES),
-        memory: dict(store_factory=Mock(), cross_agent_authorizer=lambda _: True),
         outreach: dict(telegram_token="fixture"),
     }
     server = module.create_server(**options[module])
@@ -84,81 +81,38 @@ async def test_slow_lookup_does_not_block_another_caller(monkeypatch):
     assert "slow:" in result
 
 
-async def test_shared_memory_reads_keep_their_caller(tmp_path):
-    barrier = threading.Barrier(2, timeout=5)
-    loop_thread = threading.get_ident()
-    stores = {}
-    workers = set()
-
-    def factory(caller):
-        workers.add(threading.get_ident())
-        if threading.get_ident() != loop_thread:
-            barrier.wait()
-        return stores[caller]
-
-    server = memory.create_server(store_factory=factory)
-    try:
-        for caller in ("first", "second"):
-            store = ReflectionStore(str(tmp_path / f"{caller}.db"))
-            stores[caller] = store
-            store.insert(Reflection(content=caller))
-        results = await asyncio.gather(*(_call(server, c, "memory_query") for c in stores))
-        assert [json.loads(r)["reflections"][0]["content"] for r in results] == list(stores)
-        assert loop_thread not in workers
-        assert len(workers) == 2
-    finally:
-        for store in stores.values():
-            store.close()
+def test_memory_handlers_remain_inline():
+    # Keep compound memory writes and store shutdown ordered with reads.
+    server = memory.create_server(store_factory=Mock(), cross_agent_authorizer=lambda _: True)
+    tools = server._tool_manager.list_tools()
+    assert any(t.annotations and t.annotations.readOnlyHint for t in tools)
+    for tool in tools:
+        assert not tool.is_async, tool.name
+        assert not inspect.iscoroutinefunction(tool.fn), tool.name
 
 
-@pytest.mark.parametrize("name", MEMORY_READS)
-async def test_read_waits_for_transaction_and_holds_one_lock(tmp_path, name):
-    store = ReflectionStore(str(tmp_path / "store.db"))
-    server = memory.create_server(store=store)
-    loop = asyncio.get_running_loop()
-    started = asyncio.Event()
-    original_lock = store._lock
-    outer_reads = 0
+async def test_task_creation_failure_releases_the_slot(monkeypatch):
+    from pinky_daemon import mcp_reads
 
-    class ObservedLock:
-        depth = 0
+    monkeypatch.setattr(mcp_reads, "MAX_CONCURRENT_READS", 1)
+    server = self_server.create_server()
+    pending = []
 
-        def __enter__(self):
-            nonlocal outer_reads
-            loop.call_soon_threadsafe(started.set)
-            original_lock.acquire()
-            if self.depth == 0:
-                outer_reads += 1
-            self.depth += 1
-
-        def __exit__(self, *args):
-            self.depth -= 1
-            original_lock.release()
+    def reject(coro):
+        pending.append(coro)
+        raise RuntimeError("worker unavailable")
 
     try:
-        store.insert(Reflection(id="first", content="committed"))
-        store.insert(Reflection(id="second", content="neighbor"))
-        store.create_link("first", "second", 0.9)
-        store.kg_add("project", "uses", "library")
-        store._lock = ObservedLock()
-        with original_lock:
-            store._conn.execute("UPDATE reflections SET content = 'pending'")
-            store._conn.execute("DELETE FROM kg_triples")
-            assert store._conn.in_transaction
-            read = asyncio.create_task(_call(server, "fixture", name, **MEMORY_READS[name]))
-            read.add_done_callback(lambda _: started.set())
-            try:
-                await asyncio.wait_for(started.wait(), 5)
-                waited = not read.done()
-            finally:
-                store._conn.rollback()
-        result = await asyncio.wait_for(read, 5)
-        assert waited
-        assert outer_reads == 1
-        assert result == await _call(server, "fixture", name, **MEMORY_READS[name])
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_task", reject)
+            with pytest.raises(ToolError, match="worker unavailable"):
+                await _call(server, "first", "check_inbox")
+        result = await asyncio.wait_for(_call(server, "second", "check_inbox"), 2)
+        assert "deprecated" in result
+        assert inspect.getcoroutinestate(pending[0]) == inspect.CORO_CLOSED
     finally:
-        store._lock = original_lock
-        store.close()
+        for coro in pending:
+            coro.close()
 
 
 async def test_cancelled_read_keeps_its_slot_until_the_worker_finishes(monkeypatch):

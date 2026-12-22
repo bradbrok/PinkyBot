@@ -23,7 +23,13 @@ def offload_read_tools(server: FastMCP) -> None:
             await slots.acquire()
             # Cancelling a request cannot stop a thread already running its body.
             # Keep the slot until the worker returns, including on cancellation.
-            worker = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+            work = asyncio.to_thread(fn, *args, **kwargs)
+            try:
+                worker = asyncio.create_task(work)
+            except BaseException:
+                slots.release()
+                work.close()
+                raise
             worker.add_done_callback(finished)
             return await asyncio.shield(worker)
 

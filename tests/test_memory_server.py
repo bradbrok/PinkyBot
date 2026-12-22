@@ -5,7 +5,6 @@ No network calls needed.
 """
 from __future__ import annotations
 
-import inspect
 import json
 import os
 from unittest.mock import MagicMock, patch
@@ -19,7 +18,7 @@ from pinky_memory.store import ReflectionStore
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 def _tools(srv):
-    return {t.name: inspect.unwrap(t.fn) for t in srv._tool_manager.list_tools()}
+    return {t.name: t.fn for t in srv._tool_manager.list_tools()}
 
 
 def _parse_recall(raw: str) -> dict:

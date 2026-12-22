@@ -8,7 +8,6 @@ import struct
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -142,16 +141,6 @@ def _now_iso() -> str:
 
 def _generate_id() -> str:
     return uuid.uuid4().hex[:12]
-
-
-def _locked_read(method):
-    """Keep the complete graph traversal on one side of a writer's transaction."""
-    @wraps(method)
-    def read(self, *args, **kwargs):
-        with self._lock:
-            return method(self, *args, **kwargs)
-
-    return read
 
 
 class ReflectionStore:
@@ -726,13 +715,6 @@ class ReflectionStore:
                 )
                 for row in rows
             ]
-
-    def get_links_with_neighbors(
-        self, reflection_id: str,
-    ) -> list[tuple[ReflectionLink, Reflection | None]]:
-        """Read the links and their targets under the same reentrant store lock."""
-        with self._lock:
-            return [(link, self.get(link.target_id)) for link in self.get_links(reflection_id)]
 
     def get_active_with_embeddings(
         self,
@@ -2706,7 +2688,6 @@ class ReflectionStore:
             "extraction_method": extraction_method,
         }
 
-    @_locked_read
     def kg_query(
         self,
         entity: str = "",
@@ -2794,7 +2775,6 @@ class ReflectionStore:
             self._conn.commit()
             return cursor.rowcount
 
-    @_locked_read
     def kg_timeline(self, entity: str, limit: int = 50) -> list[dict]:
         """Get chronological history of all triples involving an entity."""
         rows = self._conn.execute(
@@ -2822,7 +2802,6 @@ class ReflectionStore:
     _KG_MAX_DEPTH = 3
     _KG_MAX_NODES = 200
 
-    @_locked_read
     def kg_connections(self, entity: str, depth: int = 1) -> dict:
         """Find entities connected to an entity.
 
@@ -2922,7 +2901,6 @@ class ReflectionStore:
         ).fetchall()
         return [(r["predicate"], r["nbr"], r["direction"]) for r in rows]
 
-    @_locked_read
     def kg_what_changed(self, since: str, limit: int = 100) -> dict:
         """Summarise KG changes since a point in time.
 
@@ -3002,7 +2980,6 @@ class ReflectionStore:
             },
         }
 
-    @_locked_read
     def kg_find_contradictions(self) -> list[dict]:
         """Detect live contradictions: functional predicates with >1 active value.
 
@@ -3087,7 +3064,6 @@ class ReflectionStore:
             for r in rows
         ]
 
-    @_locked_read
     def kg_stats(self) -> dict:
         """Get knowledge graph statistics."""
         entities = self._conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0]

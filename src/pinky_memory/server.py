@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from pinky_daemon.mcp_reads import offload_read_tools
 from pinky_memory.embeddings import NoOpEmbeddingClient
 from pinky_memory.store import InvalidQueryEmbeddingError
 from pinky_memory.types import (
@@ -604,12 +603,14 @@ def create_server(
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def memory_links(reflection_id: str) -> str:
         """Get memories linked to a specific reflection — related insights, follow-ups, contradictions."""
-        links = _get_store().get_links_with_neighbors(reflection_id)
+        s = _get_store()
+        links = s.get_links(reflection_id)
         if not links:
             return json.dumps({"count": 0, "links": []})
 
         result_links = []
-        for link, neighbor in links:
+        for link in links:
+            neighbor = s.get(link.target_id)
             result_links.append({
                 "id": link.target_id,
                 "similarity": round(link.similarity, 4),
@@ -855,5 +856,4 @@ def create_server(
         _log(f"kg_stats: {result['entities']} entities, {result['triples_active']} active triples")
         return json.dumps(result)
 
-    offload_read_tools(mcp)
     return mcp
