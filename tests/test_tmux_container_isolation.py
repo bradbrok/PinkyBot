@@ -600,6 +600,11 @@ class TestBuildReplEnv:
         env = ss._build_repl_env()
         assert env["PINKY_DAEMON_URL"] == "http://host.containers.internal:8888"
 
+    def test_container_agent_does_not_expand_file_mentions(self, monkeypatch):
+        monkeypatch.setenv("PINKY_CONTAINER_RUNTIME", "podman")
+        ss = _session(registry=_FakeRegistry(_FakeAgent("agentx", "container")))
+        assert ss._build_repl_env()["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
+
     def test_container_daemon_url_env_override_wins(self, monkeypatch):
         monkeypatch.setenv("PINKY_CONTAINER_RUNTIME", "podman")
         monkeypatch.setenv("PINKY_CONTAINER_DAEMON_URL", "http://10.0.2.2:9999")

@@ -488,8 +488,9 @@ async def test_cold_start_drives_state_through_booting_to_connected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cold_start_caps_concurrent_subagents_in_spawn_env() -> None:
-    """Every Claude tmux launch carries the Mini-safe fleet fan-out cap."""
+async def test_cold_start_caps_concurrent_subagents_in_spawn_env(monkeypatch) -> None:
+    """Every Claude tmux launch carries the default subagent fan-out cap."""
+    monkeypatch.delenv("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", raising=False)
     ss, tmux = _make_session()
 
     await ss.connect()
