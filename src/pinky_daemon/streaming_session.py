@@ -167,6 +167,16 @@ class StreamingSessionConfig:
     # looked at transcript existence, not ``restart_reason``).
     force_fresh_context_once: bool = False
 
+    # Counts every change of ``model``, whoever makes it, so that a value
+    # measured for one model is not taken up again after A -> B -> A.
+    # Unannotated on purpose: not a dataclass field.
+    model_changes = 0
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "model" and value != self.model:
+            self.model_changes += 1
+        super().__setattr__(name, value)
+
 
 # Backward-compatible import name for older callers/tests. New code should use
 # TurnResponse directly.

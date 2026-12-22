@@ -112,7 +112,7 @@ from pinky_daemon.command_runner import (
 from pinky_daemon.context_window import _coerce_window, resolve_context_window
 from pinky_daemon.effort import EFFORT_LEVELS, is_ultracode, resolve_cli_effort
 from pinky_daemon.isolated_files import open_owned_transcript
-from pinky_daemon.pricing import compute_cost_from_usage, strip_tier
+from pinky_daemon.pricing import compute_cost_from_usage
 from pinky_daemon.runtime_model_catalog import ModelCatalogError
 from pinky_daemon.scheduler_delivery import accept_in_turn, scheduler_busy_delay
 from pinky_daemon.sessions import SessionUsage
@@ -153,7 +153,6 @@ from pinky_daemon.transport_state import (
     StateMachine,
     Trigger,
 )
-from pinky_daemon.turn_response import INTERRUPTED
 from pinky_daemon.wake_context import WakeContextDelivery
 from pinky_daemon.wake_prompt import (
     WakePromptInput,
@@ -414,12 +413,20 @@ def _container_start_timeout_sec() -> float:
 
 
 def _is_same_model(configured: str, reported: str) -> bool:
-    """Whether ``reported`` is what the configured model id or alias asks for."""
-    want, got = (
-        re.sub(r"-\d{8}$", "", strip_tier(model).strip().lower())
+    """Whether ``reported`` is what the configured model id or alias asks for.
+
+    A date suffix is not a difference. A ``[1m]`` that was not asked for is:
+    the same model without it can have a smaller window.
+    """
+    (want, want_tier), (got, got_tier) = (
+        re.fullmatch(r"(.*?)(?:-\d{8})?(\[.*)?", model.strip().lower(), re.DOTALL).groups("")
         for model in (configured, reported)
     )
-    return not want or want == got or (not want.startswith("claude-") and want in got)
+    if not want:
+        return True
+    if got_tier and got_tier != want_tier:
+        return False
+    return want == got or (not want.startswith("claude-") and want in got)
 
 
 def _is_dead_runtime_stderr(stderr: str) -> bool:
@@ -2196,10 +2203,6 @@ _WATCHDOG_TICK_SEC = 15.0
 # we want evidence of a *response*, not just the pasted text landing.
 _TRANSCRIPT_PASTE_SLACK = 5.0
 
-# The Interrupt hook can run before its transcript row is on disk (measured
-# under 0.3 s). Must stay below the hook script's 2 s request timeout.
-_INTERRUPT_ROW_GRACE_SEC = 1.0
-
 # #692 — background-task activity window for the stall verdict. A turn parked
 # on a long-running background task (a Dynamic Workflow, or an ``Agent`` /
 # background tool call) emits nothing to the MAIN transcript — its subagents
@@ -2687,8 +2690,13 @@ class TmuxSession(TransportReplacementMixin):
         # effort knob — what the REPL is really running at, not what we
         # asked for.
         self.last_reported_effort: str = ""
-        # (configured model, model, window) as of the last Stop hook report.
-        self._harness_report: tuple[str, str, int] = ("", "", 0)
+        # What the last accepted Stop hook said: (model, window, the config's
+        # model_changes at that time). See ``record_harness_report``.
+        self._harness_report: tuple[str, int, int] | None = None
+        # The conversation bound since the current pane was launched. Unlike
+        # ``_bound_transcript_session_id`` it does not outlive the pane.
+        self._pane_session_id: str = ""
+        self._model_mismatches_logged: set[tuple[str, str]] = set()
 
         # Resume-handle update callback (e.g. AgentRegistry persistence).
         # For tmux the resume_handle is stable from construction (= session
@@ -4579,6 +4587,11 @@ class TmuxSession(TransportReplacementMixin):
         # ``_has_completed_turn = True``. force_restart / attempt_reconnect
         # both flow through here, so this is the structural reset point.
         self._has_completed_turn = False
+        # The previous pane's Stop hook can still report. Reset before the
+        # process starts, so a bind that beats ``_start_tailer`` is kept.
+        self._harness_report = None
+        self._pane_session_id = ""
+        self._model_mismatches_logged.clear()
         # A deferred live /effort armed against the PREVIOUS REPL is moot:
         # the fresh launch carries the stashed override via --effort, and
         # typing into the new pane's splash phase would get eaten anyway.
@@ -6076,57 +6089,42 @@ class TmuxSession(TransportReplacementMixin):
         if self._tailer is not None:
             self._tailer.wake()
 
-    def _is_foreign_hook(self, session_id: str) -> bool:
-        """True if a hook came from another conversation in this workspace."""
-        bound = self._bound_transcript_session_id
-        return bool(bound and session_id and session_id != bound)
-
-    def _has_custom_provider(self) -> bool:
-        return bool(self._config.provider_url or self._config.provider_key)
-
-    def record_harness_report(self, *, session_id: str, model: object, window: object) -> None:
+    def record_harness_report(
+        self, *, session_id: str, model: object, window: object, agent_id: str = "",
+    ) -> None:
         """Keep the model and window Claude Code (2.1.345+) reported for this pane.
 
-        A bad or missing value leaves the previous one in place, or the
-        model-name guess when there is none.
+        Only a complete report from the main thread of the conversation bound
+        since this pane was launched counts; anything else changes nothing.
         """
+        size = _coerce_window(window)
         if (
             self._trace_transport_kind != "tmux_claude"
-            or self._has_custom_provider()
-            or self._is_foreign_hook(session_id)
+            or self._config.provider_url
+            or self._config.provider_key
+            or agent_id.strip()
+            or not session_id.strip()
+            or session_id.strip() != self._pane_session_id
+            or not isinstance(model, str)
+            or not model.strip()
+            or not size
         ):
             return
-        last_model, last_window = self._reported_model_and_window()
-        reported = model if isinstance(model, str) and model else last_model
-        configured = self._config.model or ""
-        self._harness_report = (configured, reported, _coerce_window(window) or last_window)
-        if reported != last_model and not _is_same_model(configured, reported):
+        self._harness_report = (model, size, self._config.model_changes)
+        mismatch = (self._config.model or "", model)
+        if not _is_same_model(*mismatch) and mismatch not in self._model_mismatches_logged:
+            self._model_mismatches_logged.add(mismatch)
             _log(
-                f"tmux[{self.agent_name}]: running model {reported!r} differs from "
-                f"configured {configured!r}"
+                f"tmux[{self.agent_name}]: running model {model!r} differs from "
+                f"configured {mismatch[0]!r}"
             )
 
     def _reported_model_and_window(self) -> tuple[str, int]:
         """The last report, or ``("", 0)`` once the configured model changed."""
-        configured, model, window = self._harness_report
-        return (model, window) if configured == (self._config.model or "") else ("", 0)
-
-    async def handle_interrupt(self, *, session_id: str, prompt_id: str) -> None:
-        """Settle an interrupted turn that left no trace in the transcript.
-
-        The tailer closes an interrupted turn at its interrupt row, in order
-        with any prompt queued behind it. Claude Code writes no such row when
-        the turn is stopped before its first output with nothing queued, so
-        after a short wait for a late row, a prompt still open is ended here.
-        """
-        if not prompt_id or self._has_custom_provider() or self._is_foreign_hook(session_id):
-            return
-        await _async_sleep(_INTERRUPT_ROW_GRACE_SEC)
-        if getattr(self._tailer, "open_prompt_id", "") != prompt_id:
-            return
-        # No await between this drain and the pop, as in handle_stop_failure.
-        self._tailer.drain_buffer()
-        await self._handle_turn_complete(TurnResponse(stop_reason=INTERRUPTED))
+        if self._harness_report is None:
+            return "", 0
+        model, window, model_changes = self._harness_report
+        return (model, window) if model_changes == self._config.model_changes else ("", 0)
 
     def set_transcript_ownership(self, projects: set[Path]) -> None:
         """Apply caller-derived ownership to current and future Claude tailers."""
@@ -6260,6 +6258,9 @@ class TmuxSession(TransportReplacementMixin):
         ):
             self._low_auto_compaction_session = requested_session_id
         self._bound_transcript_session_id = requested_session_id
+        if self._pane_session_id != requested_session_id:
+            self._pane_session_id = requested_session_id
+            self._harness_report = None
         if not self._session_ready_event.is_set():
             self._session_ready_event.set()
             _log(f"tmux[{self.agent_name}]: session-ready gate opened (SessionStart hook)")
@@ -6491,7 +6492,22 @@ class TmuxSession(TransportReplacementMixin):
     _RESTART_TOKENS_CAP_1M = 400_000
 
     def _raw_max_tokens_for_model(self) -> int:
-        """Return the model's **raw** context-window cap (no buffer).
+        """Return the **raw** context-window cap, reported or guessed.
+
+        The window Claude Code reported wins while it runs the configured
+        model. For any other model it can only lower the guess: a delayed
+        report must not hide that the context is nearly full.
+        """
+        model, window = self._reported_model_and_window()
+        if not window:
+            return self._guessed_raw_max_tokens()
+        configured = self._config.model or ""
+        if _is_same_model(configured, model):
+            return resolve_context_window(configured, reported_max=window)
+        return min(window, self._guessed_raw_max_tokens())
+
+    def _guessed_raw_max_tokens(self) -> int:
+        """Return the model's **raw** context-window cap (no buffer) by name.
 
         Mirrors ``api._streaming_context_info``'s 1M-model logic: models
         listed in ``_1M_MODELS`` cap at 1M tokens; everything else 200k.
@@ -6501,12 +6517,7 @@ class TmuxSession(TransportReplacementMixin):
         callers measuring real headroom should use
         ``_max_tokens_for_model`` (the effective cap with the
         autocompact buffer subtracted).
-
-        A window reported by Claude Code itself wins over the model name.
         """
-        reported = self._reported_model_and_window()[1]
-        if reported:
-            return resolve_context_window(self._config.model or "", reported_max=reported)
         try:
             from pinky_daemon.streaming_session import is_1m_model
             big = is_1m_model(self._config.model or "")
@@ -7128,9 +7139,6 @@ class TmuxSession(TransportReplacementMixin):
     async def _handle_turn_complete(self, response: TurnResponse) -> None:
         """Tailer callback — fired once per ``stop_hook_summary`` entry.
 
-        Also fired for a turn that was interrupted (``INTERRUPTED``): it is
-        retired like any other, but has no reply and is not counted as completed.
-
         Mirrors StreamingSession's per-turn dispatch: feed the
         conversation store, fire response_callback, fire stream_event
         for analytics. cost_callback is a no-op for tmux (subscription
@@ -7261,9 +7269,7 @@ class TmuxSession(TransportReplacementMixin):
         # Pre-#560 the worker set this after observing ``_turn_done``;
         # under concurrent dispatch the worker no longer waits between
         # turns, so the canonical "first completion" signal moves here.
-        interrupted = response.stop_reason == INTERRUPTED
-        if not interrupted:
-            self._has_completed_turn = True
+        self._has_completed_turn = True
         # ── End critical section ──────────────────────────────────────
 
         is_internal = entry.internal
@@ -7313,14 +7319,13 @@ class TmuxSession(TransportReplacementMixin):
         # consumer (accumulation, pricing, analytics, context gauge) reads it.
         if isinstance(response.usage, dict):
             response.usage = self._normalize_turn_usage(response.usage)
-        if not interrupted:
-            self._record_turn_usage(response)
-            # #648 — forward per-turn usage to analytics + cost tracking so
-            # tmux agents reach live Analytics / lifetime-cost parity with the
-            # SDK path. Must follow ``_record_turn_usage`` (it bumps
-            # ``total_turns``, used as the analytics turn_seq).
-            self._log_turn_cost_and_analytics(response)
-            await self._emit_context_usage_event()
+        self._record_turn_usage(response)
+        # #648 — forward per-turn usage to analytics + cost tracking so
+        # tmux agents reach live Analytics / lifetime-cost parity with the
+        # SDK path. Must follow ``_record_turn_usage`` (it bumps
+        # ``total_turns``, used as the analytics turn_seq).
+        self._log_turn_cost_and_analytics(response)
+        await self._emit_context_usage_event()
 
         # Stream event for analytics (usage / duration). Named
         # ``turn_completed`` to match StreamingSession + CodexSession
@@ -7537,11 +7542,6 @@ class TmuxSession(TransportReplacementMixin):
         await self._handle_turn_complete(synthesized)
         return True
 
-    def _apply_interrupt_policy(self) -> None:
-        """Custom-provider sessions keep turns open across an interrupt row."""
-        if isinstance(self._tailer, TmuxTranscriptTailer):
-            self._tailer.set_close_on_interrupt(not self._has_custom_provider())
-
     async def _start_tailer(self) -> None:
         """Construct (if needed) + start the transcript tailer, then arm
         the per-spawn first-bind state.
@@ -7659,8 +7659,6 @@ class TmuxSession(TransportReplacementMixin):
         # silently lost the #564 first-bind seek AND the #565
         # delayed recovery for the rest of its lifetime.
         self._tailer_first_bind_pending = True
-        self._harness_report = ("", "", 0)
-        self._apply_interrupt_policy()
         # Preserve the candidate snapshot taken before process creation.
         self._first_bind_wait_logged = False
 

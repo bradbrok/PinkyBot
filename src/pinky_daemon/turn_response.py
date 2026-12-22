@@ -4,9 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# ``stop_reason`` of a turn a person or the harness stopped before it finished.
-INTERRUPTED = "interrupted"
-
 
 @dataclass(init=False)
 class TurnResponse:

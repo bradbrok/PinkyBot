@@ -1162,25 +1162,23 @@ class EffortDriftRequest(BaseModel):
 
 
 class TransportWakeRequest(BaseModel):
-    """Backend-agnostic wake signal — POSTed by Stop / Interrupt / PostCompact hooks (PR8b).
+    """Backend-agnostic wake signal — POSTed by Stop / PostCompact hooks (PR8b).
 
     The ``event`` tag tells the Transport why it was woken; backends
     interpret it. For ``TmuxSession`` the tailer's ``wake()`` is
     idempotent and the event is informational — ``stop_hook_summary``
     expects new data in the transcript; ``compact`` should force a
-    re-stat in case the file rotated. ``interrupt`` means the turn of
-    ``prompt_id`` was stopped before it finished.
+    re-stat in case the file rotated.
 
     ``model`` and ``context_window_size`` are what Claude Code reported. They
     stay untyped so a malformed value cannot reject the wake itself.
     """
 
-    event: Literal["stop_hook_summary", "compact", "manual", "interrupt"] = "stop_hook_summary"
+    event: Literal["stop_hook_summary", "compact", "manual"] = "stop_hook_summary"
     label: str = "main"
     session_id: str = ""
     agent_id: str = ""
     agent_type: str = ""
-    prompt_id: str = ""
     model: Any = None
     context_window_size: Any = None
 

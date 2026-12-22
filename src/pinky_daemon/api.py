@@ -5216,7 +5216,6 @@ def create_api(
         try:
             await run_settings_worker(
                 agents.ensure_workspace_hooks, agent_name, model=effective_model,
-                interrupt_hook=not (resolved_provider_url or resolved_provider_key),
             )
         except Exception as e:
             _log(f"streaming-start: ensure_workspace_hooks({agent_name}) — {e}")
@@ -9901,7 +9900,7 @@ npm run build</pre>
     @app.post("/agents/{name}/transport/wake")
     async def transport_wake(name: str, req: TransportWakeRequest):
         """Wake the Transport's response pipeline — called by Stop /
-        Interrupt / PostCompact hooks (PR8b).
+        PostCompact hooks (PR8b).
 
         Generic across runtimes: ``TmuxSession`` uses this to wake its
         transcript tailer; future backends (e.g. a wire-protocol REPL)
@@ -9930,13 +9929,13 @@ npm run build</pre>
             # tailer start picks up where we left off.
             return {"ok": True, "agent": name, "session": None}
 
-        # A subagent's model, window or interrupt says nothing about the main turn.
-        main_thread = not req.agent_id.strip()
+        # Before the wake, so this turn's gauge already uses the report.
         report = getattr(session, "record_harness_report", None)
-        if main_thread and callable(report):
+        if callable(report):
             try:
                 report(
-                    session_id=req.session_id, model=req.model, window=req.context_window_size,
+                    session_id=req.session_id, agent_id=req.agent_id,
+                    model=req.model, window=req.context_window_size,
                 )
             except Exception as e:
                 _log(f"api: transport_wake record_harness_report raised for {name}: {e}")
@@ -9948,16 +9947,6 @@ npm run build</pre>
                 notify()
             except Exception as e:
                 _log(f"api: transport_wake notify_tail raised for {name}: {e}")
-
-        # An interrupted turn fires no Stop hook, so nothing else reports idle.
-        if req.event == "interrupt" and main_thread:
-            await set_agent_working_status(name, AgentStatusRequest(status="idle"))
-            settle = getattr(session, "handle_interrupt", None)
-            if callable(settle):
-                try:
-                    await settle(session_id=req.session_id, prompt_id=req.prompt_id)
-                except Exception as e:
-                    _log(f"api: transport_wake handle_interrupt raised for {name}: {e}")
         return {"ok": True, "agent": name, "event": req.event}
 
     @app.post("/agents/{name}/transport/stop-failure")
