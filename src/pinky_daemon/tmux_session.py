@@ -78,6 +78,7 @@ from stat import S_ISREG
 from typing import Literal
 
 from pinky_daemon import (
+    claude_session_env,
     isolated_launch_env,
     launch_env_authority,
     tmux_launch_env,
@@ -184,10 +185,6 @@ def _regular_transcript_candidates(paths: Iterator[Path]) -> Iterator[tuple[Path
 # hard ``restart_threshold_pct`` (default 80) so the agent gets an
 # early, graceful heads-up to checkpoint before the safety net trips.
 DEFAULT_CONTEXT_NUDGE_THRESHOLD_PCT = 35.0
-
-# Claude Code defaults to 20 concurrent subagents, which exceeds the Mini's
-# stable fan-out envelope. Keep the fleet cap explicit in every tmux launch.
-DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6
 
 # A successful force-fresh launch can be followed by delayed watchdog/broker
 # wakes that still see the old transcript on disk.  Keep those respawns fresh
@@ -2415,8 +2412,8 @@ GCLOUD_PROJECT GOOGLE_CLOUD_PROJECT CLOUD_ML_REGION
 """.split())
 # Every key whose presence or value is decided by the explicit Claude builder,
 # including auth helpers and the retired autocompact override.
-_CLAUDE_BUILDER_ENV_NAMES = _CLAUDE_AUTH_ENV_NAMES | frozenset({
-    "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
+_CLAUDE_BUILDER_ENV_NAMES = _CLAUDE_AUTH_ENV_NAMES | claude_session_env.NAMES | frozenset({
+    "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "PINKY_AGENT_NAME", "PINKY_AGENT_KEY",
     "PINKY_DAEMON_URL", "PINKY_CONTAINER_DAEMON_URL", "PINKY_EXPECTED_EFFORT",
     "PINKY_STRICT_EFFORT", "PINKY_TOOL_POLICY", "PINKY_SESSION_SECRET",
@@ -5181,9 +5178,7 @@ class TmuxSession(TransportReplacementMixin):
         if self.agent_name:
             env["PINKY_AGENT_NAME"] = self.agent_name
         env[_TMUX_TRANSCRIPT_BIND_MARKER_ENV] = _TMUX_TRANSCRIPT_BIND_MARKER_VALUE
-        env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] = str(
-            DEFAULT_MAX_CONCURRENT_SUBAGENTS
-        )
+        env.update(claude_session_env.build_env(pane=True))
         env["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"] = "false"
         # Surface the RESOLVED effort (#151): the drift hook compares this to
         # the runtime $CLAUDE_EFFORT, which reports xhigh under ultracode — so
