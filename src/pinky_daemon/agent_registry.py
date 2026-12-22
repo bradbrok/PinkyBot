@@ -47,6 +47,7 @@ from pinky_daemon.agent_signing_key_store import (
 )
 from pinky_daemon.cron_utils import _field_matches
 from pinky_daemon.effort import is_ultracode
+from pinky_daemon.fallback_model import validate_fallback_model
 from pinky_daemon.isolated_policy import ISOLATED_GRANTS
 from pinky_daemon.model_roster import load_bundled
 from pinky_daemon.model_roster import parse as parse_model_roster
@@ -636,6 +637,7 @@ class Agent:
     name: str  # Unique identifier (e.g., "oleg", "leo", "kai")
     display_name: str = ""  # Human-friendly name
     model: str = "opus"  # Default model for new sessions
+    fallback_model: str = "auto"  # auto, off, or the model id for a turn the main model can't take
     soul: str = ""  # Core identity, personality, purpose
     users: str = ""  # Who this agent serves, user profiles
     boundaries: str = ""  # Rules, constraints, what to avoid
@@ -754,6 +756,7 @@ class Agent:
             "name": self.name,
             "display_name": self.display_name or self.name,
             "model": self.model,
+            "fallback_model": self.fallback_model,
             "soul": self.soul,
             "users": self.users,
             "boundaries": self.boundaries,
@@ -2335,6 +2338,7 @@ class AgentRegistry:
             ("codex_home", "TEXT NOT NULL DEFAULT ''"),
             # load_skill cap in characters; 0 = the whole skill (unchanged).
             ("skill_load_cap", "INTEGER NOT NULL DEFAULT 0"),
+            ("fallback_model", "TEXT NOT NULL DEFAULT 'auto'"),
         ]
         for col, typedef in migrations:
             if col not in existing:
@@ -3554,6 +3558,8 @@ except Exception as exc:
             validate_restart_tokens_cap(kwargs["restart_tokens_cap"])
         if "skill_load_cap" in kwargs:
             validate_skill_load_cap(kwargs["skill_load_cap"])
+        if "fallback_model" in kwargs:
+            kwargs["fallback_model"] = validate_fallback_model(kwargs["fallback_model"])
         force_soul = bool(kwargs.pop("force_soul", False))
         soul_source = str(kwargs.pop("soul_source", "registry-update") or "registry-update")
         with self._rmw_lock:
@@ -3566,7 +3572,7 @@ except Exception as exc:
                 )
 
             updates = {}
-            for key in ("display_name", "model", "soul", "users", "boundaries",
+            for key in ("display_name", "model", "fallback_model", "soul", "users", "boundaries",
                         "system_prompt",
                         "permission_mode", "max_turns", "timeout", "restart_threshold_pct",
                         "context_nudge_threshold_pct", "restart_tokens_cap",
@@ -3805,6 +3811,8 @@ except Exception as exc:
             validate_restart_tokens_cap(kwargs["restart_tokens_cap"])
         if "skill_load_cap" in kwargs:
             validate_skill_load_cap(kwargs["skill_load_cap"])
+        if "fallback_model" in kwargs:
+            kwargs["fallback_model"] = validate_fallback_model(kwargs["fallback_model"])
         with self._rmw_lock:
             return self._register_locked(name, create_only=create_only, **kwargs)
 
@@ -3857,6 +3865,7 @@ except Exception as exc:
                 name=name,
                 display_name=kwargs.get("display_name", ""),
                 model=kwargs.get("model", "opus"),
+                fallback_model=kwargs.get("fallback_model", "auto"),
                 soul=kwargs.get("soul", ""),
                 users=kwargs.get("users", ""),
                 boundaries=kwargs.get("boundaries", ""),
@@ -3926,9 +3935,9 @@ except Exception as exc:
                     runtime, transport, provider_url, provider_key, provider_model, provider_ref,
                     codex_home,
                     thinking_effort, strict_effort_enforcement, dedicated_config_dir,
-                    watchdog_config,
+                    watchdog_config, fallback_model,
                     created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (agent.name, agent.display_name, agent.model, agent.soul,
                  agent.users, agent.boundaries,
                  agent.system_prompt, agent.working_dir, agent.permission_mode,
@@ -3951,7 +3960,7 @@ except Exception as exc:
                  agent.codex_home,
                  agent.thinking_effort, int(agent.strict_effort_enforcement),
                  int(agent.dedicated_config_dir),
-                 json.dumps(agent.watchdog_config),
+                 json.dumps(agent.watchdog_config), agent.fallback_model,
                      agent.created_at, agent.updated_at),
                     name=name,
                     create_only=create_only,
@@ -4006,7 +4015,7 @@ except Exception as exc:
         "disallowed_tools, thinking_effort, watchdog_config, last_seen_at, "
         "strict_effort_enforcement, context_nudge_threshold_pct, isolated, "
         "isolation_mode, container_image, dedicated_config_dir, codex_home, restart_tokens_cap, "
-        "tool_policy_enabled, isolated_grants, skill_load_cap"
+        "tool_policy_enabled, isolated_grants, skill_load_cap, fallback_model"
     )
 
     @contextmanager
@@ -9776,6 +9785,7 @@ except Exception as exc:
             tool_policy_enabled=bool(row[57]) if len(row) > 57 else False,
             isolated_grants=self._decode_isolated_grants(row[58]) if len(row) > 58 else [],
             skill_load_cap=row[59] if len(row) > 59 else 0,
+            fallback_model=row[60] if len(row) > 60 and row[60] else "auto",
         )
 
     @staticmethod

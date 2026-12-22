@@ -276,6 +276,9 @@ from pinky_daemon.sessions import (
     SessionType,
     is_purgeable_legacy_session,
 )
+from pinky_daemon.sessions import (
+    resolved_runtime as _resolved_runtime,
+)
 from pinky_daemon.shared_mcp import (
     SHARED_MCP_HOST,
     SHARED_MCP_PORT,
@@ -4092,10 +4095,6 @@ def create_api(
     def _rebuild_enabled() -> bool:
         return os.environ.get("PINKY_SESSION_CLASS_REBUILD", "0") == "1"
 
-    def _resolved_runtime(agent):
-        runtime = (getattr(agent, "runtime", "") or "").strip()
-        return runtime or ("codex_cli" if (agent.provider_url or "").strip() == "codex_cli" else "claude_sdk")
-
     def _runtime_transport(agent):
         runtime = _resolved_runtime(agent)
         transport = (getattr(agent, "transport", "") or "sdk").strip() or "sdk"
@@ -4179,7 +4178,7 @@ def create_api(
             "enabled", "runtime", "transport", "model", "provider_url", "provider_key",
             "provider_model", "provider_ref", "working_dir", "isolation_mode", "container_image",
             "codex_home", "permission_mode", "max_turns", "thinking_effort", "allowed_tools",
-            "disallowed_tools", "strict_effort_enforcement",
+            "disallowed_tools", "strict_effort_enforcement", "fallback_model",
         ))
 
     def _merged_agent(agent, updates):
@@ -4214,6 +4213,8 @@ def create_api(
         if ss._config.model != model:
             ss._reported_context_max_tokens = 0
         ss._config.model = model
+        ss._config.fallback_model = agent.fallback_model
+        ss._config.runtime = _resolved_runtime(agent)
         ss._config.provider_url = provider_url
         ss._config.provider_key = provider_key
         ss._config.thinking_effort = effort
@@ -5289,6 +5290,8 @@ def create_api(
             agent_name=agent_name,
             label=label,
             model=effective_model,
+            fallback_model=agent.fallback_model,
+            runtime=runtime,
             working_dir=work_dir,
             allowed_tools=effective_tools,
             disallowed_tools=effective_disallowed,
@@ -8050,6 +8053,8 @@ npm run build</pre>
         worker = manager.create(
             session_id=worker_id,
             model=_clone_provider_model or agent.model,
+            fallback_model=agent.fallback_model,
+            runtime=_resolved_runtime(agent),
             soul=agent.soul,
             working_dir=main_session.working_dir,
             allowed_tools=agent.allowed_tools or None,
@@ -9429,6 +9434,7 @@ npm run build</pre>
                 create_only=True,
                 display_name=req.display_name,
                 model=req.model,
+                fallback_model=req.fallback_model,
                 soul=req.soul,
                 users=req.users,
                 boundaries=req.boundaries,
@@ -14514,6 +14520,8 @@ npm run build</pre>
         session = manager.create(
             session_id=session_id,
             model=_spawn_provider_model or agent.model,
+            fallback_model=agent.fallback_model,
+            runtime=_resolved_runtime(agent),
             soul=agent.soul,
             working_dir=str(work_dir),
             allowed_tools=agent.allowed_tools or None,

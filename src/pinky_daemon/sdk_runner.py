@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pinky_daemon import claude_session_env
 from pinky_daemon.claude_runner import RunResult
 from pinky_daemon.effort import resolve_cli_effort
+from pinky_daemon.fallback_model import resolve_fallback_model
 from pinky_daemon.hooks import HookContext, HookEvent, HookManager
 from pinky_daemon.launch_env_authority import FERRY_DAEMON_ONLY
 
@@ -34,6 +35,8 @@ class SDKRunnerConfig:
 
     # Model selection
     model: str | None = None
+    runtime: str = field(default="claude_sdk", kw_only=True)
+    fallback_model: str = ""  # Agent setting (auto, off or a model id), resolved per run
 
     # MCP servers (dict of name -> config, or an explicit --mcp-config path)
     mcp_servers: dict | str = field(default_factory=dict)
@@ -154,6 +157,13 @@ class SDKRunner:
 
         if self._config.model:
             options.model = self._config.model
+
+        fallback_model = resolve_fallback_model(
+            self._config.fallback_model, self._config.model, runtime=self._config.runtime,
+            provider_url=self._config.provider_url, provider_key=self._config.provider_key,
+        )
+        if fallback_model:
+            options.fallback_model = fallback_model
 
         if self._config.max_turns:
             options.max_turns = self._config.max_turns

@@ -111,6 +111,10 @@
     let providerDirty = false;
     let thinkingEffort = 'medium';
     let thinkingEffortDirty = false;
+    let fallbackModel = 'auto';          // 'auto' | 'off' | model id
+    let fallbackModelOther = false;      // typing an id that is not in the list
+    let fallbackModelDirty = false;
+    let detailIsCodex = false;           // Codex has no fallback model
     let detailIsolationMode = 'local';   // 'local' | 'container' — detail Runtime tab editor state
     let detailContainerImage = '';       // OCI image ref shown/edited in the detail Runtime tab
     let containerRuntime = { enabled: false, binary: null, default_image: null, ready: false, unavailable: true };
@@ -755,6 +759,10 @@
             providerDirty = false;
             thinkingEffort = agent.thinking_effort || 'medium';
             thinkingEffortDirty = false;
+            fallbackModel = agent.fallback_model || 'auto';
+            fallbackModelOther = !['auto', 'off', ...anthropicModels.map(m => m.model_id)].includes(fallbackModel);
+            fallbackModelDirty = false;
+            detailIsCodex = agent.runtime === 'codex_cli' || agent.provider_url === 'codex_cli';
             detailIsolationMode = (agent.isolation_mode || 'local').toLowerCase();
             detailContainerImage = agent.container_image || '';
             containerImageOverride = '';
@@ -841,6 +849,16 @@
         await api('PUT', `/agents/${currentAgent}/effort`, { effort: thinkingEffort });
         thinkingEffortDirty = false;
         toast('Thinking effort saved — restart session to apply');
+    }
+    async function saveFallbackModel() {
+        try {
+            await api('PUT', `/agents/${currentAgent}`, { fallback_model: fallbackModel });
+        } catch {
+            toast('Fallback model not saved — check the model id', 'error');
+            return;
+        }
+        fallbackModelDirty = false;
+        toast('Fallback model saved — restart session to apply');
     }
     async function saveWorkingDir() { if (!detailWorkingDir) { toast('Enter a path', 'error'); return; } await api('PUT', `/agents/${currentAgent}`, { working_dir: detailWorkingDir }); toast('Working directory saved'); refreshAgents(); }
 
@@ -2114,6 +2132,38 @@
                     <span style="color:var(--gray-mid);font-size:0.7rem;margin-left:auto">{$_('agents_extra.provider_change_hint')}</span>
                 </div>
                 {/if}
+            {/if}
+
+            {#if !detailIsCodex}
+            <!-- Fallback Model -->
+            <SectionHeader title={$_('agents_extra.fallback_model_label')} variant="detail" style="margin-top:0.5rem">
+                <svelte:fragment slot="actions">
+                    {#if fallbackModelDirty && fallbackModel.trim()}<button class="btn btn-sm btn-primary" on:click={saveFallbackModel}>{$_('common.save')}</button>{/if}
+                </svelte:fragment>
+            </SectionHeader>
+            <div style="padding:1rem 1.5rem;background:var(--surface-2);border-radius:var(--radius-lg);margin-top:0.5rem">
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
+                    <select class="form-select" aria-label={$_('agents_extra.fallback_model_label')} style="flex:1;min-width:140px"
+                        value={fallbackModelOther ? '__other__' : fallbackModel}
+                        on:change={e => {
+                            fallbackModelOther = e.currentTarget.value === '__other__';
+                            fallbackModel = fallbackModelOther ? '' : e.currentTarget.value;
+                            fallbackModelDirty = true;
+                        }}>
+                        <option value="auto">{$_('agents_extra.fallback_model_auto')}</option>
+                        <option value="off">{$_('agents_extra.fallback_model_off')}</option>
+                        {#each anthropicModels as m}
+                            <option value={m.model_id}>{m.display_name}</option>
+                        {/each}
+                        <option value="__other__">{$_('agents_extra.fallback_model_other')}</option>
+                    </select>
+                    {#if fallbackModelOther}
+                        <input type="text" class="form-input" bind:value={fallbackModel} on:input={() => fallbackModelDirty = true}
+                            aria-label={$_('agents_extra.fallback_model_other')} placeholder="model-id" style="flex:1;min-width:140px">
+                    {/if}
+                </div>
+                <div style="font-size:0.75rem;color:var(--gray-mid);margin-top:0.5rem">{$_('agents_extra.fallback_model_hint')}</div>
+            </div>
             {/if}
 
             <!-- Thinking Effort -->

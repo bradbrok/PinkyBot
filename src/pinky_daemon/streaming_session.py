@@ -29,6 +29,7 @@ from pinky_daemon.api_readiness import (
 )
 from pinky_daemon.context_window import resolve_context_window
 from pinky_daemon.effort import CLI_EFFORT_LEVELS, resolve_cli_effort
+from pinky_daemon.fallback_model import resolve_fallback_model
 from pinky_daemon.launch_env_authority import FERRY_DAEMON_ONLY
 from pinky_daemon.model_roster import load_bundled
 from pinky_daemon.sessions import SessionUsage
@@ -107,6 +108,8 @@ class StreamingSessionConfig:
     agent_name: str = ""
     label: str = "main"
     model: str = ""
+    runtime: str = field(default="claude_sdk", kw_only=True)
+    fallback_model: str = ""  # Agent setting (auto, off or a model id), resolved at launch
     working_dir: str = "."
     allowed_tools: list[str] = field(default_factory=list)
     disallowed_tools: list[str] = field(default_factory=list)
@@ -521,6 +524,13 @@ class StreamingSession(TransportReplacementMixin):
 
         if self._config.model:
             options.model = self._config.model
+
+        fallback_model = resolve_fallback_model(
+            self._config.fallback_model, self._config.model, runtime=self._config.runtime,
+            provider_url=self._config.provider_url, provider_key=self._config.provider_key,
+        )
+        if fallback_model:
+            options.fallback_model = fallback_model
 
         if self._config.max_turns:
             options.max_turns = self._config.max_turns
