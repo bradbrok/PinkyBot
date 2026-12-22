@@ -70,7 +70,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2390,6 +2390,26 @@ _EFFORT_DIALOG_NEEDLES = ("change effort", "effort level?")
 _MODEL_DIALOG_NEEDLES = ("change model", "switch model?")
 _MODEL_ERROR_NEEDLES = ("unknown model", "invalid model", "not a valid model")
 
+# ``/mcp reconnect all`` (#1354). An older CLI does not know the command.
+_MCP_RECONNECT_MIN_CLI = (2, 1, 284)
+_MCP_RECONNECT_WINDOW_SEC = 45.0
+_MCP_RECONNECT_POLL_SEC = 0.5
+
+
+def _composer_text(screen: str) -> str | None:
+    """The text in Claude Code's input box, or None if a dialog or view hides the box.
+
+    The box is the lowest ``❯`` row on the screen and sits between two rules.
+    """
+    rows = [row.strip() for row in screen.splitlines()]
+    top = max((i for i, row in enumerate(rows) if row.startswith("❯")), default=0)
+    if not top or not rows[top - 1].startswith("──"):
+        return None
+    for end in range(top + 1, len(rows)):
+        if rows[end].startswith("──"):
+            return "\n".join(rows[top:end])[1:].strip()
+    return None
+
 
 # Auth names shared by host Claude sessions and dreams are builder-owned;
 # configured values (including empty strings) remain in the private payload.
@@ -2663,6 +2683,14 @@ class TmuxSession(TransportReplacementMixin):
         # once the current work drains — armed by ``apply_effort_live`` when
         # the pane is busy, consumed by ``_handle_turn_complete`` at idle.
         self._pending_live_effort: str | None = None
+        # CLI version the running pane writes on its transcript rows; "" until
+        # the first row. The daemon host's own CLI can be another version.
+        self._pane_cli_version = ""
+        # Each paste takes this first, and ``reconnect_mcp`` holds it until its
+        # caller is done. It is not ``_repl_control_lock``: a live model switch
+        # waits for that one with the agent's lifecycle lock held, and the
+        # relaunch after a failed reconnect needs the lifecycle lock.
+        self._mcp_reconnect_lock = asyncio.Lock()
         # Actual runtime effort as last reported by hooks ($CLAUDE_EFFORT
         # piggybacked on the PreToolUse tool-use POST, or a drift report).
         # Empty until the first hook fires. This is the READ side of the
@@ -3823,6 +3851,60 @@ class TmuxSession(TransportReplacementMixin):
         _log(f"tmux[{self.agent_name}]: /model {model} applied live")
         return "live"
 
+    @asynccontextmanager
+    async def reconnect_mcp(
+        self, handshaken: Callable[[float], bool], *, window: float = _MCP_RECONNECT_WINDOW_SEC,
+    ):
+        """Type ``/mcp reconnect all`` into the idle pane; yield whether the tools came back.
+
+        ``handshaken(since)`` is the gateway's word that this agent has an open
+        MCP session handshaken at or after ``since``. While it reconnects,
+        Claude Code shows a dialog that drops whatever is pasted into it
+        (measured on 2.1.355), so no message is pasted before the caller leaves
+        the block. A caller that relaunches after a failure does so inside it.
+        """
+        version = re.match(r"(\d+)\.(\d+)\.(\d+)", self._pane_cli_version)
+        if (
+            self._trace_transport_kind != "tmux_claude"
+            or self._config.provider_url
+            or self._config.provider_key
+            or version is None
+            or tuple(map(int, version.groups())) < _MCP_RECONNECT_MIN_CLI
+        ):
+            yield False
+            return
+        async with self._mcp_reconnect_lock:
+            async with self._repl_control_lock:
+                ok = await self._type_mcp_reconnect(handshaken, window)
+            yield ok
+
+    async def _type_mcp_reconnect(
+        self, handshaken: Callable[[float], bool], window: float
+    ) -> bool:
+        if (
+            self.state != SessionState.CONNECTED
+            or self._repl_busy()
+            or await self._pane_is_animating()
+        ):
+            return False
+        async with self._pane_input_lock:
+            screen = (await self._tmux.capture_pane(lines=0)).stdout or ""
+            # A person at the pane can start a turn that the daemon does not track.
+            if _composer_text(screen) != "" or "esc to interrupt" in screen:
+                return False
+            typed_at = time.time()
+            if not await self._type_repl_command("/mcp reconnect all"):
+                return False
+        deadline = time.monotonic() + window
+        while self.state == SessionState.CONNECTED and time.monotonic() < deadline:
+            screen = (await self._tmux.capture_pane(lines=0)).stdout or ""
+            # A client that already came back by itself opens no new session.
+            nothing_to_do = "No MCP servers need reconnecting" in screen.rpartition("/mcp reconnect all")[2]
+            if _composer_text(screen) is not None and handshaken(0.0 if nothing_to_do else typed_at):
+                return True
+            await asyncio.sleep(_MCP_RECONNECT_POLL_SEC)
+        return False
+
     # ── Lifecycle methods ───────────────────────────────────────────────
 
     async def connect(self, *, trigger: Trigger = Trigger.BROKER) -> None:
@@ -4563,6 +4645,7 @@ class TmuxSession(TransportReplacementMixin):
         # the fresh launch carries the stashed override via --effort, and
         # typing into the new pane's splash phase would get eaten anyway.
         self._pending_live_effort = None
+        self._pane_cli_version = ""
 
         # Transport-specific state publication belongs after every teardown
         # precondition and immediately before command/env construction. The
@@ -5471,6 +5554,16 @@ class TmuxSession(TransportReplacementMixin):
                 # live receipts, while accepted/dropped ones are terminal. Do
                 # not terminalize the same object a second time through this
                 # pre-paste slot.
+                self._inflight_turn = None
+            elif (
+                self._mcp_reconnect_lock.locked()
+                and not in_hand.internal
+                and in_hand.scheduler_delivery is None
+                and not in_hand.pane_delivery_started
+            ):
+                # #1354: a chat message that ``reconnect_mcp`` kept out of the
+                # pane. Nothing ran, so the next session gets it.
+                self._prepend_message_queue([in_hand])
                 self._inflight_turn = None
             else:
                 evt = in_hand.completion_event
@@ -11534,6 +11627,8 @@ class TmuxSession(TransportReplacementMixin):
         source_identity: tuple[int, int] | None = None,
     ) -> None:
         """Consume transcript evidence strong enough for exact-turn receipts."""
+        if isinstance(version := entry.get("version"), str):
+            self._pane_cli_version = version
         entry_type = entry.get("type")
         if entry_type == "system":
             self._observe_compaction(entry)
@@ -12463,7 +12558,7 @@ class TmuxSession(TransportReplacementMixin):
         # apply (which sends, settles, and may confirm a dialog) can't
         # interleave with this paste — two send paths into one pane.
         while True:
-            async with self._repl_control_lock:
+            async with self._mcp_reconnect_lock, self._repl_control_lock:
                 if self._drop_stale_context_nudge(turn):
                     return False
                 # A scheduler-side cancel can land while this task awaits the

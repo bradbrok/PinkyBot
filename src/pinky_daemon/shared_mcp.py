@@ -183,6 +183,12 @@ _probe_ledger: dict[str, dict] = {}
 # post-builder delivery failure all mean a missed request alone isn't proof).
 # Per-agent: {launch_id, nonce, gateway_epoch, requested_at}.
 _probe_request_ledger: dict[str, dict] = {}
+# Open MCP sessions whose client finished the handshake with this gateway
+# generation: (mount, transport, session id) -> (agent, handshake time). A client
+# lists tools only after it has read the reply to its ``initialize``, so an entry
+# proves a round trip without a tool call. It does not count as ``bound``: only
+# the in-place reconnect reads it (#1354).
+_ready_sessions: dict[tuple[str, str, str], tuple[str, float]] = {}
 _ledger_lock = threading.Lock()
 
 
@@ -196,6 +202,7 @@ def bump_gateway_epoch() -> str:
     with _ledger_lock:
         _probe_ledger.clear()
         _probe_request_ledger.clear()
+        _ready_sessions.clear()
     return _gateway_epoch
 
 
@@ -312,6 +319,30 @@ def record_mcp_success(agent_name: str) -> None:
                 "gateway_epoch": _gateway_epoch,
                 "observed_at": time.time(),
             }
+
+
+def record_session_ready(session: tuple[str, str, str], agent_name: str) -> None:
+    """Note that ``agent_name``'s client finished the handshake on ``session``."""
+    with _ledger_lock:
+        _ready_sessions[session] = (agent_name, time.time())
+
+
+def forget_session(session: tuple[str, str, str]) -> None:
+    """Drop a session whose stream closed or that its client deleted."""
+    with _ledger_lock:
+        _ready_sessions.pop(session, None)
+
+
+def has_ready_session(agent_name: str, since: float = 0.0) -> bool:
+    """Whether the agent has an open pinky-self session, handshaken at or after ``since``.
+
+    pinky-self is the server whose tools (heartbeat, ``mcp_probe``) prove ``bound``.
+    """
+    with _ledger_lock:
+        return any(
+            session[0] == "self" and name == agent_name and ready_at >= since
+            for session, (name, ready_at) in _ready_sessions.items()
+        )
 
 
 def get_probe_status(agent_name: str) -> dict:
@@ -535,6 +566,7 @@ class AgentNameMiddleware:
             except ValueError:
                 session_id = "<invalid>"
         key = (mount, transport, session_id)
+        scope["pinky.mcp_session"] = key
         if session_id and self._session_principals.get(key) != principal:
             if mode != "off":
                 _log(
@@ -564,6 +596,7 @@ class AgentNameMiddleware:
                     self._session_principals[(mount, "http", created)] = principal
                 if transport == "http" and scope.get("method") == "DELETE" and status == 200:
                     self._session_principals.pop(key, None)
+                    forget_session(key)
             elif (
                 message["type"] == "http.response.body"
                 and transport == "sse"
@@ -593,6 +626,7 @@ class AgentNameMiddleware:
         finally:
             for opened in opened_sse:
                 self._session_principals.pop(opened, None)
+                forget_session(opened)
             _current_dream_correlation.reset(correlation_token)
             _current_agent.reset(agent_token)
 
