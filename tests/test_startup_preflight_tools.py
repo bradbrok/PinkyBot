@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ def admin_tools(monkeypatch):
         api_url="http://fixture.invalid",
         tool_gates=["admin"],
     )
-    state.tools = {tool.name: tool.fn for tool in server._tool_manager.list_tools()}
+    state.tools = {tool.name: inspect.unwrap(tool.fn) for tool in server._tool_manager.list_tools()}
     return state
 
 

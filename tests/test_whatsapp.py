@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from unittest.mock import MagicMock, patch
@@ -303,7 +304,7 @@ class TestGetMe:
 
 class TestConditionalToolRegistration:
     def _tools(self, srv):
-        return {t.name: t.fn for t in srv._tool_manager.list_tools()}
+        return {t.name: inspect.unwrap(t.fn) for t in srv._tool_manager.list_tools()}
 
     def test_no_tools_when_no_platforms(self):
         from pinky_outreach.server import create_server

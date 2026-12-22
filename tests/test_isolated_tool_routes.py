@@ -489,7 +489,7 @@ def identity_policy_server(monkeypatch):
         calls.append((method, path))
         return {"name": "caller", "model": "fixture-model", "agent": "", "sessions": []}
 
-    fn = server._tool_manager.get_tool("who_am_i").fn
+    fn = inspect.unwrap(server._tool_manager.get_tool("who_am_i").fn)
     cells = dict(zip(fn.__code__.co_freevars, fn.__closure__ or ()))
     monkeypatch.setattr(cells["_api"], "cell_contents", recorder)
     registry = SimpleNamespace(get=lambda name: SimpleNamespace(isolated=True))

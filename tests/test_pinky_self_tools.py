@@ -5,6 +5,7 @@ to return preset JSON responses — no live daemon required.
 """
 from __future__ import annotations
 
+import inspect
 import json
 from unittest.mock import MagicMock, patch
 
@@ -28,7 +29,7 @@ def srv():
 
 
 def _tools(srv):
-    return {t.name: t.fn for t in srv._tool_manager.list_tools()}
+    return {t.name: inspect.unwrap(t.fn) for t in srv._tool_manager.list_tools()}
 
 
 def _mock_api(responses: dict):

@@ -16,6 +16,7 @@ import sys
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from pinky_daemon.mcp_reads import offload_read_tools
 from pinky_outreach.discord import DiscordAdapter, DiscordError
 from pinky_outreach.imessage import iMessageAdapter, iMessageError
 from pinky_outreach.slack import SlackAdapter, SlackError
@@ -768,4 +769,5 @@ def create_server(
         else:
             return _err(f"Platform '{platform}' not supported.")
 
+    offload_read_tools(mcp)
     return mcp

@@ -1,5 +1,6 @@
 """Read tools use scoped routes or return a plain refusal without response data."""
 
+import inspect
 import io
 import json
 import urllib.error
@@ -46,7 +47,7 @@ def _server(instance, name="tenant"):
 
 
 def _functions(server):
-    return {tool.name: tool.fn for tool in server._tool_manager.list_tools()}
+    return {tool.name: inspect.unwrap(tool.fn) for tool in server._tool_manager.list_tools()}
 
 
 @pytest.fixture

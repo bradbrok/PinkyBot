@@ -40,6 +40,7 @@ from mcp.types import ToolAnnotations
 
 from pinky_daemon.auth import build_internal_auth_headers, resolve_request_signing_secret
 from pinky_daemon.isolated_policy import isolated_read_refusal
+from pinky_daemon.mcp_reads import offload_read_tools
 from pinky_daemon.shared_mcp import (
     LazyAgentName,
     record_mcp_success,
@@ -3188,4 +3189,5 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
     if "apps" in tool_gates:
         _register_apps_tools()
 
+    offload_read_tools(mcp)
     return mcp
