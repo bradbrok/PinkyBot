@@ -30,6 +30,26 @@ CLASSES = {
 }
 
 
+def sdk_missing_session_error(requested_id):
+    """The bundled CLI rejects the resume before any user turn."""
+    from claude_agent_sdk._errors import ResultError
+
+    message = f"No conversation found with session ID: {requested_id}"
+    return ResultError(
+        f"Claude Code returned an error result: {message}",
+        data={
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "errors": [message],
+            "startup_failure_reason": "resume_target_not_found",
+            "session_id": requested_id,
+            "num_turns": 0,
+        },
+        exit_code=1,
+    )
+
+
 class SDKPeer:
     def __init__(self, options=None):
         self.options = options

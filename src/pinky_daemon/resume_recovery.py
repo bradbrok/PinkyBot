@@ -10,6 +10,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Literal
 
+EXPECTED_SDK_VERSION = "0.2.201"
+
 
 def enabled() -> bool:
     return os.environ.get("PINKY_RESUME_FAILSAFE", "0") == "1"
@@ -56,14 +58,31 @@ class RecoveryOperation:
 
 
 def sdk_rejection(error: BaseException, requested_id: str, generation: int) -> ResumeEvidence | None:
-    from claude_agent_sdk._errors import ProcessError
+    from claude_agent_sdk._errors import ResultError
 
-    # Pinned SDK 0.2.163 / bundled CLI 2.1.286: observed during initialize, without a query.
-    # 0.2.163 raises ResultError (a ProcessError subclass) with this same rendering.
-    expected = ("Claude Code returned an error result: No conversation found with session ID: "
-                f"{requested_id} (exit code: 1)")
-    if (is_uuid(requested_id) and isinstance(error, ProcessError)
-            and error.exit_code == 1 and str(error) == expected):
+    # Bundled CLI 2.1.354 rejects an unknown ID during initialize, before any query.
+    # Clearing a saved handle requires both the exact rendering and the result frame.
+    if not is_uuid(requested_id) or not isinstance(error, ResultError):
+        return None
+    message = f"No conversation found with session ID: {requested_id}"
+    data = error.data
+    turns = data.get("num_turns")
+    if (
+        error.exit_code == 1
+        and error.stderr is None
+        and str(error) == f"Claude Code returned an error result: {message} (exit code: 1)"
+        and data.get("type") == "result"
+        and data.get("subtype") == "error_during_execution"
+        and data.get("is_error") is True
+        and data.get("startup_failure_reason") == "resume_target_not_found"
+        and data.get("session_id") == requested_id
+        and data.get("errors") == [message]
+        and type(turns) is int and turns == 0
+        and data.get("api_error_status") is None
+        and data.get("terminal_reason") is None
+        and data.get("stop_reason") is None
+        and data.get("result") is None
+    ):
         return ResumeEvidence("claude_sdk", "initialize", "missing_conversation", generation)
     return None
 
@@ -91,7 +110,10 @@ def sdk_contract() -> tuple[str, bool]:
     except PackageNotFoundError:
         installed = "unknown"
     display = installed if len(installed) <= 64 and re.fullmatch(r"\d+\.\d+\.\d+(?:[a-z0-9.+-]{0,20})?", installed) else "unknown"
-    compatible = installed == "0.2.163" and str(ProcessError("canary", exit_code=1)) == "canary (exit code: 1)"
+    compatible = (
+        installed == EXPECTED_SDK_VERSION
+        and str(ProcessError("canary", exit_code=1)) == "canary (exit code: 1)"
+    )
     return display, compatible
 
 

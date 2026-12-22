@@ -158,3 +158,33 @@ def test_codex_pane_env_is_unchanged(tmp_path):
     config = StreamingSessionConfig(agent_name="sample", working_dir=str(tmp_path))
     env = CodexTmuxSession(config, tmux_control=MagicMock())._build_repl_env()
     assert not {*SHARED, ACCOUNT_DIALOG} & env.keys()
+
+
+@pytest.mark.parametrize("path", ["streaming", "sdk_runner"])
+@pytest.mark.parametrize(
+    ("url", "key", "expected_token"),
+    [
+        ("", "", None),
+        ("", "fixture", ""),
+        ("endpoint", "", "no-key-configured"),
+        ("endpoint", "fixture", "fixture"),
+    ],
+    ids=["unchanged", "key-only", "url-only", "url-and-key"],
+)
+async def test_sdk_provider_credentials(tmp_path, monkeypatch, path, url, key, expected_token):
+    inherited = {
+        "ANTHROPIC_API_KEY": "parent-key",
+        "ANTHROPIC_AUTH_TOKEN": "parent-token",
+        "CLAUDE_CODE_OAUTH_TOKEN": "parent-login",
+    }
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+    env = await launch_env(path, tmp_path, monkeypatch, provider_url=url, provider_key=key)
+    if expected_token is None:
+        assert not inherited.keys() & env.keys()
+        assert "ANTHROPIC_BASE_URL" not in env
+        return
+    assert env.get("ANTHROPIC_BASE_URL", "") == url
+    assert env["ANTHROPIC_API_KEY"] == key
+    assert env["ANTHROPIC_AUTH_TOKEN"] == expected_token
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == ""

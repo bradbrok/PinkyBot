@@ -13,6 +13,7 @@ from pinky_daemon.codex_app_server import CodexAppServerError
 from pinky_daemon.codex_session import CodexSession
 from pinky_daemon.streaming_session import StreamingSession, StreamingSessionConfig
 from pinky_daemon.transport_state import SessionState
+from tests.recovery_test_support import sdk_missing_session_error
 
 
 @pytest.fixture(autouse=True)
@@ -306,16 +307,7 @@ async def test_missing_rollout_message_after_turn_submission_is_not_retried(tmp_
 async def test_sdk_verified_missing_target_one_owner_and_one_fresh_attempt(
     tmp_path, monkeypatch, fresh_fails,
 ):
-    from claude_agent_sdk._errors import ProcessError
-
-    # SDK 0.2.163 Query._read_messages propagates the CLI error result through
-    # a pending initialize (as ResultError, a ProcessError subclass with the same
-    # rendering). Verified offline with its bundled CLI: this exact
-    # requested-UUID message rejects connect before any user query is sent.
-    rejection = ProcessError(
-        f"Claude Code returned an error result: No conversation found with session ID: {MISSING_THREAD}",
-        exit_code=1,
-    )
+    rejection = sdk_missing_session_error(MISSING_THREAD)
     ss = StreamingSession(StreamingSessionConfig(
         agent_name="sample", working_dir=str(tmp_path), resume_handle=MISSING_THREAD,
     ))
@@ -371,8 +363,6 @@ async def test_sdk_verified_missing_target_one_owner_and_one_fresh_attempt(
 
 
 async def test_sdk_reconnect_backoff_cannot_reset_fresh_budget(tmp_path, monkeypatch):
-    from claude_agent_sdk._errors import ProcessError
-
     ss = StreamingSession(StreamingSessionConfig(
         agent_name="sample", working_dir=str(tmp_path), resume_handle=MISSING_THREAD,
     ))
@@ -383,10 +373,10 @@ async def test_sdk_reconnect_backoff_cannot_reset_fresh_budget(tmp_path, monkeyp
 
     def factory(options):
         options_seen.append(options.resume)
-        error = ProcessError(
-            f"Claude Code returned an error result: No conversation found with session ID: {MISSING_THREAD}",
-            exit_code=1,
-        ) if len(options_seen) == 1 else RuntimeError("fresh failed")
+        error = (
+            sdk_missing_session_error(MISSING_THREAD)
+            if len(options_seen) == 1 else RuntimeError("fresh failed")
+        )
         return SimpleNamespace(connect=AsyncMock(side_effect=error), disconnect=AsyncMock())
 
     monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", factory)
@@ -434,8 +424,6 @@ async def test_sdk_missing_target_lookalike_cannot_retry(tmp_path, monkeypatch, 
 
 
 async def test_sdk_two_attempts_share_outer_startup_timeout(tmp_path, monkeypatch):
-    from claude_agent_sdk._errors import ProcessError
-
     from pinky_daemon.api import _bounded_cold_start_connect
 
     ss = StreamingSession(StreamingSessionConfig(
@@ -449,10 +437,7 @@ async def test_sdk_two_attempts_share_outer_startup_timeout(tmp_path, monkeypatc
 
         async def connect():
             if index == 0:
-                raise ProcessError(
-                    f"Claude Code returned an error result: No conversation found with session ID: {MISSING_THREAD}",
-                    exit_code=1,
-                )
+                raise sdk_missing_session_error(MISSING_THREAD)
             await asyncio.Event().wait()
 
         return SimpleNamespace(connect=connect, disconnect=AsyncMock())
@@ -487,10 +472,7 @@ async def test_resume_rejection_after_early_turn_notification_cannot_retry(tmp_p
 async def test_missing_target_cleanup_failure_never_spawns_fresh(tmp_path, monkeypatch):
     from claude_agent_sdk._errors import ProcessError
 
-    error = ProcessError(
-        f"Claude Code returned an error result: No conversation found with session ID: {MISSING_THREAD}",
-        exit_code=1,
-    )
+    error = sdk_missing_session_error(MISSING_THREAD)
     client = SimpleNamespace(connect=AsyncMock(side_effect=error),
                              disconnect=AsyncMock(side_effect=RuntimeError("still live")))
     factory = MagicMock(return_value=client)
@@ -609,10 +591,7 @@ async def test_sdk_cleanup_uses_operation_deadline_and_claims_budget_first(tmp_p
     ))
     operation = RecoveryOperation(deadline=time.monotonic() + 0.03)
     ss._recovery_operation = operation
-    error = ProcessError(
-        f"Claude Code returned an error result: No conversation found with session ID: {MISSING_THREAD}",
-        exit_code=1,
-    )
+    error = sdk_missing_session_error(MISSING_THREAD)
 
     async def disconnect():
         assert operation.fresh_used

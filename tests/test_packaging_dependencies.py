@@ -3,6 +3,8 @@
 import tomllib
 from pathlib import Path
 
+from pinky_daemon.resume_recovery import EXPECTED_SDK_VERSION
+
 
 def _project() -> dict:
     pyproject = Path(__file__).parents[1] / "pyproject.toml"
@@ -29,4 +31,4 @@ def test_buzz_dependencies_are_in_base_install() -> None:
 
 
 def test_claude_agent_sdk_excludes_allowed_tools_injection_versions() -> None:
-    assert "claude-agent-sdk>=0.2.163,<0.3" in _project()["dependencies"]
+    assert f"claude-agent-sdk>={EXPECTED_SDK_VERSION},<0.3" in _project()["dependencies"]
