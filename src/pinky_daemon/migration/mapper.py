@@ -33,8 +33,7 @@ MODEL_MAP: dict[str, tuple[str, str | None]] = {
     # Add more as OpenClaw's model list expands
 }
 
-# Mapper uses haiku-4-5 for speed/cost — all tasks are structural, not creative
-_MAPPER_MODEL = "claude-haiku-4-5-20251001"
+_MAPPER_MODEL = "claude-haiku-5-5"
 
 
 def _log(msg: str) -> None:
@@ -121,7 +120,7 @@ def _get_anthropic_client():
     return anthropic.Anthropic(api_key=api_key)
 
 
-def _call_claude(system: str, user: str, *, max_tokens: int = 2048) -> str:
+def _call_claude(system: str, user: str, *, max_tokens: int = 2800) -> str:
     """Synchronous Claude call. Returns the text content of the response.
 
     Uses haiku for speed — all mapper tasks are structural parsing, not creative.
@@ -130,10 +129,16 @@ def _call_claude(system: str, user: str, *, max_tokens: int = 2048) -> str:
     response = client.messages.create(
         model=_MAPPER_MODEL,
         max_tokens=max_tokens,
+        thinking={"type": "disabled"},
         system=system,
         messages=[{"role": "user", "content": user}],
     )
-    return response.content[0].text if response.content else ""
+    if response.stop_reason in ("refusal", "max_tokens"):
+        _log(f"mapper: stop_reason={response.stop_reason}")
+    for block in response.content:
+        if block.type == "text":
+            return block.text
+    return ""
 
 
 def _extract_json(text: str) -> Any:
@@ -172,7 +177,12 @@ def _extract_json(text: str) -> Any:
                         except json.JSONDecodeError:
                             break
 
-    raise ValueError(f"_extract_json: no valid JSON found in Claude response: {text[:200]!r}")
+    raise ValueError("No valid JSON in mapper response")
+
+
+def _failure_summary(error: Exception, reply: str) -> str:
+    # Conversion errors can quote a field from the source document.
+    return f"{type(error).__name__}, reply_chars={len(reply)}"
 
 
 # ── Public mapper functions ────────────────────────────────────────────────────
@@ -215,14 +225,15 @@ entirely personality (no ethics/limits), put everything in "soul" and leave
 
     user = f"Split this SOUL.md:\n\n{soul_md}"
 
+    raw = ""
     try:
-        raw = _call_claude(system, user, max_tokens=4096)
+        raw = _call_claude(system, user, max_tokens=5500)
         parsed = _extract_json(raw)
         soul = parsed.get("soul", "").strip()
         boundaries = parsed.get("boundaries", "").strip()
         return (soul, boundaries)
     except Exception as e:
-        _log(f"mapper.split_soul_boundaries: Claude call failed ({e}), returning unsplit soul")
+        _log(f"mapper.split_soul_boundaries: {_failure_summary(e, raw)}, returning unsplit soul")
         return (soul_md, "")
 
 
@@ -265,8 +276,9 @@ If there are no parseable tasks, return an empty array: []"""
 
     user = f"Parse these scheduled tasks:\n\n{heartbeat_md}"
 
+    raw = ""
     try:
-        raw = _call_claude(system, user, max_tokens=2048)
+        raw = _call_claude(system, user, max_tokens=2800)
         parsed = _extract_json(raw)
         if not isinstance(parsed, list):
             return []
@@ -286,7 +298,7 @@ If there are no parseable tasks, return an empty array: []"""
                 entries.append(entry)
         return entries
     except Exception as e:
-        _log(f"mapper.parse_heartbeat_schedules: Claude call failed ({e}), returning []")
+        _log(f"mapper.parse_heartbeat_schedules: {_failure_summary(e, raw)}, returning []")
         return []
 
 
@@ -340,8 +352,9 @@ If the input is empty, return []."""
         batch_text = "\n\n".join(batch)
         user = f"Classify these memory entries:\n\n{batch_text}"
 
+        raw = ""
         try:
-            raw = _call_claude(system, user, max_tokens=4096)
+            raw = _call_claude(system, user, max_tokens=5500)
             parsed = _extract_json(raw)
             if not isinstance(parsed, list):
                 continue
@@ -368,7 +381,10 @@ If the input is empty, return []."""
                     entities=entities,
                 ))
         except Exception as e:
-            _log(f"mapper.classify_memories: batch {batch_start} failed ({e}), skipping batch")
+            _log(
+                f"mapper.classify_memories: skipping batch {batch_start} "
+                f"({_failure_summary(e, raw)})"
+            )
             continue
 
     return all_drafts
@@ -414,8 +430,9 @@ If there are no distinct directives, return []."""
 
     user = f"Extract directives from this AGENTS.md:\n\n{agents_md}"
 
+    raw = ""
     try:
-        raw = _call_claude(system, user, max_tokens=4096)
+        raw = _call_claude(system, user, max_tokens=5500)
         parsed = _extract_json(raw)
         if not isinstance(parsed, list):
             return _fallback_paragraph_split(agents_md)
@@ -434,7 +451,7 @@ If there are no distinct directives, return []."""
         return drafts if drafts else _fallback_paragraph_split(agents_md)
 
     except Exception as e:
-        _log(f"mapper.split_directives: Claude call failed ({e}), falling back to paragraph split")
+        _log(f"mapper.split_directives: {_failure_summary(e, raw)}, using paragraph split")
         return _fallback_paragraph_split(agents_md)
 
 
