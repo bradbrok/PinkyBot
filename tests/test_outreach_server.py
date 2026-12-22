@@ -4,6 +4,7 @@ All adapter calls are mocked — no live Telegram/Discord/Slack tokens needed.
 """
 from __future__ import annotations
 
+import inspect
 import json
 from unittest.mock import MagicMock, patch
 
@@ -69,7 +70,7 @@ def no_srv():
 
 
 def _tools(srv):
-    return {t.name: t.fn for t in srv._tool_manager.list_tools()}
+    return {t.name: inspect.unwrap(t.fn) for t in srv._tool_manager.list_tools()}
 
 
 # ── No platforms configured ────────────────────────────────────────────────────
