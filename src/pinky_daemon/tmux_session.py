@@ -110,6 +110,7 @@ from pinky_daemon.command_runner import (
     RunuserCommandRunner,
 )
 from pinky_daemon.effort import EFFORT_LEVELS, is_ultracode, resolve_cli_effort
+from pinky_daemon.fallback_model import resolve_fallback_model
 from pinky_daemon.isolated_files import open_owned_transcript
 from pinky_daemon.pricing import compute_cost_from_usage
 from pinky_daemon.runtime_model_catalog import ModelCatalogError
@@ -4937,6 +4938,14 @@ class TmuxSession(TransportReplacementMixin):
         # Optional model override.
         if self._config.model:
             parts.extend(["--model", self._config.model])
+        # Answers a turn when the main model is overloaded or unavailable. The
+        # next turn, and every launch, goes back to --model.
+        fallback_model = resolve_fallback_model(
+            self._config.fallback_model, self._config.model,
+            provider_url=self._config.provider_url, provider_key=self._config.provider_key,
+        )
+        if fallback_model:
+            parts.extend(["--fallback-model", fallback_model])
         # Thinking effort (#151). tmux historically never passed --effort, so a
         # configured effort was only hook-detected, never actually applied.
         # Pass the flag for EVERY resolved level — including medium. The CLI
@@ -4990,7 +4999,8 @@ class TmuxSession(TransportReplacementMixin):
             f"mode={'continue' if use_continue else 'fresh'} "
             f"force_fresh={force_fresh} "
             f"fresh_grace={in_fresh_grace} "
-            f"prior_transcript={has_prior}"
+            f"prior_transcript={has_prior} "
+            f"fallback_model={fallback_model or 'none'}"
         )
         return cmd
 

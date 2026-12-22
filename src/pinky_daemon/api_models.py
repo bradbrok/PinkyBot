@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from pinky_daemon.agent_registry import validate_restart_tokens_cap
+from pinky_daemon.fallback_model import validate_fallback_model
 from pinky_daemon.model_roster_state import MANAGED_FIELDS
 from pinky_daemon.skill_sections import validate_skill_load_cap
 
@@ -377,6 +378,13 @@ class RegisterAgentRequest(BaseModel):
         return v
 
     model: str = "opus"
+    fallback_model: str = "auto"  # auto, off, or a model id
+
+    @field_validator("fallback_model")
+    @classmethod
+    def _fallback_model_valid(cls, value: str) -> str:
+        return validate_fallback_model(value)
+
     soul: str = ""
     users: str = ""
     boundaries: str = ""
@@ -462,6 +470,13 @@ class UpdateAgentRequest(BaseModel):
 
     display_name: str | None = None
     model: str | None = None
+    fallback_model: str | None = None  # auto, off, or a model id
+
+    @field_validator("fallback_model")
+    @classmethod
+    def _fallback_model_valid(cls, value: str | None) -> str | None:
+        return None if value is None else validate_fallback_model(value)
+
     soul: str | None = None
     users: str | None = None
     boundaries: str | None = None

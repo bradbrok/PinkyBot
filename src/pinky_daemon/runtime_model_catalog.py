@@ -138,6 +138,18 @@ def lookup_model(model_id: str) -> dict | None:
         return dict(row)
 
 
+def list_provider_models(provider: str) -> list[dict]:
+    """Return all rows of one provider, or none when the registry cannot be read."""
+    with _LOCK:
+        if _registry is None:
+            return []
+        try:
+            return _registry.list_models(provider=provider, active_only=False)
+        except Exception as exc:
+            _log_read_error(f"{provider} models", exc)
+            return []
+
+
 def get_1m_models() -> set[str] | None:
     """Return the bound DB's authoritative 1M set, or ``None`` for fallback."""
     global _one_million_cache, _one_million_loaded
