@@ -542,6 +542,8 @@
   },
   "agents": {
     "title": "Агенти",
+    "login_expires": "Вхід у Claude діє до",
+    "login_expired": "Термін входу в Claude минув",
     "new_agent": "Новий агент",
     "no_agents": "Немає зареєстрованих агентів. Створіть вище.",
     "configure": "Налаштувати",

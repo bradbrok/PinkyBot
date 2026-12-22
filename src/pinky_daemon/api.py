@@ -4683,6 +4683,16 @@ def create_api(
 
         return _on_stream_event
 
+    from pinky_daemon.login_expiry import LoginExpiryMonitor
+
+    def _allow_login_check(agent):
+        if (hold := _storage_hold_for(agent.name)) and hold["held"]:
+            return False
+        url, key, _ = _resolve_agent_provider(agent)
+        return not (url or key)
+
+    login_expiry = LoginExpiryMonitor(agents, _broker_send, allowed=_allow_login_check)
+
     async def _on_auth_failure(agent_name: str, error: str) -> None:
         """Streaming-session hook: record an auth failure and alert the operator.
 
@@ -16579,11 +16589,17 @@ npm run build</pre>
         )
         app.state.db_permission_sweep_task = asyncio.create_task(app.state.db_permission_sweep.run())
 
+        app.state.login_expiry_task = asyncio.create_task(login_expiry.run())
+
     @app.on_event("shutdown")
     async def on_shutdown():
         """Stop scheduler, autonomy, broker pollers, and streaming sessions on shutdown."""
         if app.state.relay_receiver is not None:
             await app.state.relay_receiver.close()
+        expiry_task = getattr(app.state, "login_expiry_task", None)
+        if expiry_task is not None:
+            expiry_task.cancel()
+            await asyncio.gather(expiry_task, return_exceptions=True)
         permission_task = getattr(app.state, "db_permission_sweep_task", None)
         if permission_task is not None:
             permission_task.cancel()
@@ -16745,6 +16761,10 @@ npm run build</pre>
         except Exception as e:
             _log(f"admin/watchdog: auth_tracker.status raised: {e}")
             out["auth_status"] = {"status": "unknown", "error": str(e)}
+        out["login_expires_at"] = {
+            a.name: end for a in agents.list(enabled_only=True)
+            if (end := login_expiry.expires_at(a))
+        }
         # #104: per-class non-auth alert trackers (billing_error, rate_limit).
         transport_status: dict[str, dict] = {}
         for et, tracker in transport_failure_trackers.items():
@@ -18084,6 +18104,7 @@ npm run build</pre>
             "role": agent.role,
             "session": session_info,
             "legacy_session": legacy_session,
+            "login_expires_at": login_expiry.expires_at(agent),
             "heartbeat": heartbeat_info,
             "tasks": task_info,
             "autonomy": {
