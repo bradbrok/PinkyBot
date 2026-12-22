@@ -10,6 +10,7 @@ import os
 import shlex
 import subprocess
 import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,6 +19,7 @@ from pinky_daemon.auth_alerts import resolve_operator_chat
 from pinky_daemon.provisioning import local_config_dir
 
 PROBE_TIMEOUT = 30
+WARNING_HOUR = 9
 _SETTING = "claude_login_expiry"
 _log = logging.getLogger(__name__)
 
@@ -36,6 +38,13 @@ def _instant(value) -> datetime | None:
         return dt.astimezone(UTC) if dt.tzinfo else None
     except (ValueError, OverflowError):
         return None
+
+
+@dataclass(frozen=True)
+class _LoginStatus:
+    """A successful check can confirm that there is no expiry."""
+
+    expires_at: datetime | None
 
 
 class LoginExpiryMonitor:
@@ -63,7 +72,8 @@ class LoginExpiryMonitor:
             return local_config_dir(wd)
         return None
 
-    def _probe(self, directory: str) -> datetime | None:
+    def _probe(self, directory: str) -> _LoginStatus | None:
+        """Return None on failure so a transient error cannot erase a known date."""
         # Allow only the environment needed to locate the CLI and local account.
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
         env["CLAUDE_CONFIG_DIR"] = directory
@@ -87,10 +97,18 @@ class LoginExpiryMonitor:
             if proc.returncode:
                 return None
             obj = json.loads(data)
-            if not isinstance(obj, dict) or obj.get("loggedIn") is not True:
+            if not isinstance(obj, dict) or not isinstance(obj.get("loggedIn"), bool):
                 return None
-            if obj.get("authMethod") == "claude.ai":
-                return _instant(obj.get("loginExpiresAt"))
+            method = obj.get("authMethod")
+            expiry = obj.get("loginExpiresAt")
+            if not obj["loggedIn"] or (method is None and expiry is None):
+                return _LoginStatus(None)
+            if not isinstance(method, str) or not method.strip():
+                return None
+            if method != "claude.ai" or expiry is None:
+                return _LoginStatus(None)
+            end = _instant(expiry)
+            return _LoginStatus(end) if end else None
         except (OSError, ValueError, RecursionError):
             # Decoder and process errors may include private output.
             pass
@@ -149,14 +167,13 @@ class LoginExpiryMonitor:
         if state.get("checked_on") != today:
             if self._draining and self._draining.is_alive():
                 return
-            end = await asyncio.to_thread(self._probe, directory)
+            status = await asyncio.to_thread(self._probe, directory)
             current = self.agents.get(agent.name)
             if self._directory(current) != directory or current.created_at != agent.created_at:
                 return
-            state.update(
-                scope=_login_scope(agent), checked_on=today,
-                expires_at=end.isoformat() if end else None,
-            )
+            state.update(scope=_login_scope(agent), checked_on=today)
+            if status is not None:
+                state["expires_at"] = status.expires_at.isoformat() if status.expires_at else None
             self.agents.set_agent_setting(agent.name, _SETTING, json.dumps(state))
 
         end = _instant(state.get("expires_at"))
@@ -164,8 +181,11 @@ class LoginExpiryMonitor:
         if not end or end - now > timedelta(days=7):
             return
         expired = end <= now
+        local_now = now.astimezone(zone)
+        if not expired and local_now.hour < WARNING_HOUR:
+            return
         key = "ended_at" if expired else "warned_on"
-        marker = end.isoformat() if expired else now.astimezone(zone).date().isoformat()
+        marker = end.isoformat() if expired else local_now.date().isoformat()
         if state.get(key) == marker:
             return
         chat, platform = resolve_operator_chat(

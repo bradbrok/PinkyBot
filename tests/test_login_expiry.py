@@ -152,9 +152,21 @@ async def test_owner_day_restart_and_single_final_notice(scenario, caplog):
     await s.monitor().check()
     assert s.send.await_count == 1
     assert len((s.root / "calls").read_text().splitlines()) == 1
-    s.now += timedelta(hours=3)
+    s.now = datetime(2026, 3, 8, 5, 10, tzinfo=UTC)  # 00:10 EST
+    await s.monitor().check()
+    assert len((s.root / "calls").read_text().splitlines()) == 2
+    assert s.send.await_count == 1
+    s.now = datetime(2026, 3, 8, 12, 59, tzinfo=UTC)  # 08:59 EDT
+    await s.monitor().check()
+    assert s.send.await_count == 1
+    s.now += timedelta(minutes=1)
     await s.monitor().check()
     assert s.send.await_count == 2
+    assert "expires" in s.send.await_args.args[-1]
+    s.now += timedelta(minutes=15)
+    await s.monitor().check()
+    assert s.send.await_count == 2
+    assert len((s.root / "calls").read_text().splitlines()) == 2
     s.now = end - timedelta(minutes=1)
     await s.monitor().check()
     assert s.send.await_count == 3
@@ -168,6 +180,85 @@ async def test_owner_day_restart_and_single_final_notice(scenario, caplog):
         await s.monitor().check()
     assert s.send.await_count == 4
     assert PRIVATE not in caplog.text
+
+
+async def test_overnight_expiry_is_reported_on_the_next_check(scenario):
+    s = scenario
+    end = datetime(2026, 3, 8, 7, tzinfo=UTC)  # 03:00 EDT
+    reply(s.root, end.isoformat())
+    s.now = end - timedelta(minutes=5)
+    await s.monitor().check()
+    s.send.assert_not_awaited()
+    s.now += timedelta(minutes=15)
+    await s.monitor().check()
+    s.send.assert_awaited_once()
+    assert "expired on 2026-03-08 03:00 EDT" in s.send.await_args.args[-1]
+    s.now += timedelta(hours=6)
+    await s.monitor().check()
+    s.send.assert_awaited_once()
+    assert len((s.root / "calls").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("failure", [
+    "timeout", "exit-1", "broken-json", "bad-status", "bad-method", "bad-date",
+])
+async def test_failed_probe_keeps_cached_expiry_and_morning_warning(
+    scenario, failure, monkeypatch, caplog,
+):
+    from pinky_daemon import login_expiry
+
+    s = scenario
+    end = (s.now + timedelta(days=7, hours=1)).isoformat()
+    reply(s.root, end)
+    await s.monitor().check()
+    s.send.assert_not_awaited()
+
+    if failure == "timeout":
+        monkeypatch.setattr(login_expiry, "PROBE_TIMEOUT", 1)
+        (s.root / "slow").touch()
+    elif failure == "exit-1":
+        reply(s.root, (s.now + timedelta(days=45)).isoformat())
+        (s.root / "fail").touch()
+    elif failure == "broken-json":
+        (s.root / "reply").write_text("{" + PRIVATE)
+    elif failure == "bad-status":
+        (s.root / "reply").write_text('{"loggedIn":"false"}')
+    elif failure == "bad-method":
+        (s.root / "reply").write_text('{"loggedIn":true,"authMethod":[]}')
+    else:
+        reply(s.root, PRIVATE)
+
+    s.now = datetime(2026, 3, 8, 5, 10, tzinfo=UTC)  # 00:10 EST
+    await s.monitor().check()
+    assert s.monitor().expires_at(s.agent) == end
+    s.send.assert_not_awaited()
+    s.now = datetime(2026, 3, 8, 13, tzinfo=UTC)  # 09:00 EDT
+    await s.monitor().check()
+    s.send.assert_awaited_once()
+    assert "expires on 2026-03-14 20:00 EDT" in s.send.await_args.args[-1]
+    assert len((s.root / "calls").read_text().splitlines()) == 2
+    assert PRIVATE not in caplog.text
+    assert_settings_private(s.registry)
+
+
+@pytest.mark.parametrize("status", [
+    {"loggedIn": False},
+    {"loggedIn": True},
+    {"loggedIn": True, "authMethod": "api_key", "loginExpiresAt": "2026-03-10T00:00:00Z"},
+    {"loggedIn": True, "authMethod": "claude.ai"},
+    {"loggedIn": True, "authMethod": "claude.ai", "loginExpiresAt": None},
+])
+async def test_definitive_no_expiry_clears_cached_date(scenario, status):
+    s = scenario
+    end = (s.now + timedelta(days=7, hours=1)).isoformat()
+    reply(s.root, end)
+    await s.monitor().check()
+    assert s.monitor().expires_at(s.agent) == end
+    (s.root / "reply").write_text(json.dumps(status))
+    s.now += timedelta(days=1)
+    await s.monitor().check()
+    assert s.monitor().expires_at(s.agent) is None
+    s.send.assert_not_awaited()
 
 
 async def test_window_boundary_and_renewal(scenario):
