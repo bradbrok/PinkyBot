@@ -72,6 +72,9 @@ def sdk_env(*, provider_url: str, provider_key: str) -> dict[str, str]:
             env["ANTHROPIC_BASE_URL"] = provider_url
         # Omitting a name would inherit it from the launching process.
         env["ANTHROPIC_API_KEY"] = provider_key or ""
-        env["ANTHROPIC_AUTH_TOKEN"] = provider_key or _KEYLESS_PROVIDER_TOKEN
+        # A first-party API key belongs only in x-api-key.
+        env["ANTHROPIC_AUTH_TOKEN"] = (
+            (provider_key or _KEYLESS_PROVIDER_TOKEN) if provider_url else ""
+        )
         env["CLAUDE_CODE_OAUTH_TOKEN"] = ""
     return env
