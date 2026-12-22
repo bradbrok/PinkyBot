@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from pinky_memory.embeddings import NoOpEmbeddingClient
 from pinky_memory.store import InvalidQueryEmbeddingError
@@ -569,7 +570,7 @@ def create_server(
         del s  # release reference
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def introspect(
         timeframe: str = "all",
         type: str = "",
@@ -599,7 +600,7 @@ def create_server(
             "</memory-context>"
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def memory_links(reflection_id: str) -> str:
         """Get memories linked to a specific reflection — related insights, follow-ups, contradictions."""
         s = _get_store()
@@ -622,7 +623,7 @@ def create_server(
         _log(f"memory_links: {len(result_links)} links for {reflection_id}")
         return json.dumps({"count": len(result_links), "links": result_links})
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def memory_query(
         preset: str = "",
         type: str = "",
@@ -736,7 +737,7 @@ def create_server(
             _log(f"kg_add: ({subject}) --[{predicate}]--> ({object})")
         return json.dumps(result)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def kg_query(
         entity: str = "",
         predicate: str = "",
@@ -774,7 +775,7 @@ def create_server(
         _log(f"kg_invalidate: ({subject}) --[{predicate}]--> ({object}) → {count} invalidated")
         return json.dumps({"invalidated": count})
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def kg_timeline(entity: str, limit: int = 50) -> str:
         """Get chronological history of all facts about an entity.
         Shows active and expired facts in time order.
@@ -784,7 +785,7 @@ def create_server(
         _log(f"kg_timeline: {entity} → {len(results)} facts")
         return json.dumps({"entity": entity, "count": len(results), "timeline": results})
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def kg_connections(entity: str, depth: int = 1) -> str:
         """Find entities connected to a given entity.
         depth=1 (default): direct outgoing (entity → X) + incoming (X → entity)
@@ -799,7 +800,7 @@ def create_server(
         _log(f"kg_connections: {entity} depth={depth} → {total} direct, {reached} multi-hop")
         return json.dumps({"entity": entity, **result})
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def kg_what_changed(since: str, limit: int = 100) -> str:
         """Summarise what changed in the knowledge graph since a point in time.
         since: ISO date/datetime (e.g. "2026-06-01") or epoch seconds.
@@ -812,7 +813,7 @@ def create_server(
         _log(f"kg_what_changed: since={since} → +{c['added']} added, -{c['ended']} ended")
         return json.dumps(result)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def kg_find_contradictions() -> str:
         """Detect live contradictions in the knowledge graph.
         Finds functional predicates (single-value-expected, e.g. lives_in,
@@ -847,7 +848,7 @@ def create_server(
         )
         return json.dumps(result)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def kg_stats() -> str:
         """Get knowledge graph statistics — entity count, triple count, predicates."""
         s = _get_store()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import sqlite3
@@ -33,7 +34,8 @@ TOOL_DESCRIPTION = (
 
 def _tool():
     srv = create_server(agent_name=AGENT, api_url="http://localhost:9999", tool_gates=[])
-    return next(t for t in srv._tool_manager.list_tools() if t.name == "load_skill")
+    tool = next(t for t in srv._tool_manager.list_tools() if t.name == "load_skill")
+    return tool.model_copy(update={"fn": inspect.unwrap(tool.fn)})
 
 
 class FakeApi:

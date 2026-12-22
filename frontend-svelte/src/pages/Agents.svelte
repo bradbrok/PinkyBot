@@ -254,7 +254,7 @@
 
     // Runtime data: presence (status, last_seen) + context %
     let presenceMap = {};  // name -> { status, last_seen }
-    let contextMap = {};   // name -> context_used_pct
+    let healthMap = {};    // name -> context usage and dedicated login expiry
 
     async function refreshPresence() {
         try {
@@ -265,15 +265,17 @@
         } catch {}
     }
 
-    async function refreshContextPct(names) {
+    async function refreshAgentHealth(names) {
         const results = await Promise.allSettled(
-            names.map(n => api('GET', `/agents/${n}/health`).then(h => ({ name: n, pct: h?.session?.context_used_pct ?? 0 })))
+            names.map(name => api('GET', `/agents/${name}/health`).then(h => ({
+                name, pct: h?.session?.context_used_pct ?? 0, expires: h?.login_expires_at,
+            })))
         );
-        const m = { ...contextMap };
+        const next = { ...healthMap };
         for (const r of results) {
-            if (r.status === 'fulfilled') m[r.value.name] = r.value.pct;
+            if (r.status === 'fulfilled') next[r.value.name] = r.value;
         }
-        contextMap = m;
+        healthMap = next;
     }
 
     function normalizeContainerRuntime(data = {}) {
@@ -560,7 +562,7 @@
 
             // Kick off runtime enrichment in parallel, non-blocking
             refreshPresence();
-            refreshContextPct(agentList.map(a => a.name));
+            refreshAgentHealth(agentList.map(a => a.name));
         } catch (e) {
             console.error('Failed to refresh agents:', e);
             toast('Failed to load agents', 'error');
@@ -1496,7 +1498,9 @@
                         {@const agentStatus = a.working_status === 'working' ? 'working' : (agentPresence.status || 'unknown')}
                         {@const statusColor = agentStatus === 'working' ? 'var(--green)' : agentStatus === 'online' || agentStatus === 'idle' ? 'var(--yellow)' : 'var(--text-muted)'}
                         {@const statusText = agentStatus === 'working' ? 'working' : agentStatus === 'online' ? 'idle' : agentStatus}
-                        {@const agentCtxPct = contextMap[a.name] ?? 0}
+                        {@const agentCtxPct = healthMap[a.name]?.pct ?? 0}
+                        {@const loginEnd = healthMap[a.name]?.expires}
+                        {@const remaining = Date.parse(loginEnd) - Date.now()}
                         {@const nudgePct = a.restart_threshold_pct || 80}
                         {@const ctxRatio = agentCtxPct / nudgePct}
                         {@const ctxColor = ctxRatio >= 1 ? 'var(--red)' : ctxRatio >= 0.75 ? 'var(--yellow)' : 'var(--green)'}
@@ -1524,6 +1528,16 @@
                                     <span style="color:var(--text-muted);font-style:italic">No active session</span>
                                 {/if}
                             </div>
+
+                            {#if loginEnd && Number.isFinite(remaining)}
+                                <div class="login-expiry" class:expired={remaining <= 0} class:soon={remaining > 0 && remaining <= 7 * 86400000}>
+                                    {remaining <= 0 ? $_('agents.login_expired') : $_('agents.login_expires')}
+                                    <time datetime={loginEnd}>{new Date(loginEnd).toLocaleString(undefined, {
+                                        year: 'numeric', month: 'short', day: 'numeric',
+                                        hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+                                    })}</time>
+                                </div>
+                            {/if}
 
                             <!-- Context bar + stats -->
                             <div class="agent-stats">
@@ -3191,6 +3205,9 @@
         border-radius: var(--radius-lg); cursor: pointer; transition: all 0.15s;
     }
     .agent-card:hover { background: var(--surface-2); border-color: var(--text-muted); transform: translateY(-1px); }
+    .login-expiry { font-size: 0.78rem; color: var(--text-secondary); }
+    .login-expiry.soon { color: var(--tone-warning-text); }
+    .login-expiry.expired { color: var(--red); }
     .agent-header { display: flex; align-items: center; gap: 0.5rem; }
     .agent-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
     .agent-name { font-family: var(--font-grotesk); font-size: 0.95rem; font-weight: 700; flex: 1; }

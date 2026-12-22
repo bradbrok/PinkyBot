@@ -7,7 +7,7 @@ route registration. All HTTP payload schemas live here.
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -1184,6 +1184,9 @@ class TransportWakeRequest(BaseModel):
     idempotent and the event is informational — ``stop_hook_summary``
     expects new data in the transcript; ``compact`` should force a
     re-stat in case the file rotated.
+
+    ``model`` and ``context_window_size`` are what Claude Code reported. They
+    stay untyped so a malformed value cannot reject the wake itself.
     """
 
     event: Literal["stop_hook_summary", "compact", "manual"] = "stop_hook_summary"
@@ -1191,6 +1194,8 @@ class TransportWakeRequest(BaseModel):
     session_id: str = ""
     agent_id: str = ""
     agent_type: str = ""
+    model: Any = None
+    context_window_size: Any = None
 
 
 class TransportTranscriptPathRequest(BaseModel):

@@ -542,6 +542,8 @@
   },
   "agents": {
     "title": "Agentes",
+    "login_expires": "El inicio de sesión de Claude caduca el",
+    "login_expired": "El inicio de sesión de Claude caducó el",
     "new_agent": "Nuevo agente",
     "no_agents": "No hay agentes registrados. Crea uno arriba.",
     "configure": "Configurar",

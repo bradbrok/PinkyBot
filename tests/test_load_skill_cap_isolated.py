@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import urllib.error
 import urllib.request
@@ -54,7 +55,7 @@ def _load_skill_through_daemon(d, monkeypatch, **kwargs):
     )
     tool = next(t for t in srv._tool_manager.list_tools() if t.name == "load_skill")
     try:
-        return tool.fn(skill_name="long-fixture", **kwargs), calls
+        return inspect.unwrap(tool.fn)(skill_name="long-fixture", **kwargs), calls
     finally:
         client.close()
 

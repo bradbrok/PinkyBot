@@ -110,6 +110,7 @@ from pinky_daemon.command_runner import (
     LocalCommandRunner,
     RunuserCommandRunner,
 )
+from pinky_daemon.context_window import _coerce_window
 from pinky_daemon.effort import EFFORT_LEVELS, is_ultracode, resolve_cli_effort
 from pinky_daemon.fallback_model import resolve_fallback_model
 from pinky_daemon.isolated_files import open_owned_transcript
@@ -2670,6 +2671,12 @@ class TmuxSession(TransportReplacementMixin):
         # effort knob — what the REPL is really running at, not what we
         # asked for.
         self.last_reported_effort: str = ""
+        # What the last accepted Stop hook said: (model, window, the config's
+        # model_changes at that time). See ``record_harness_report``.
+        self._harness_report: tuple[str, int, int] | None = None
+        # The conversation bound since the current pane was launched. Unlike
+        # ``_bound_transcript_session_id`` it does not outlive the pane.
+        self._pane_session_id: str = ""
 
         # Resume-handle update callback (e.g. AgentRegistry persistence).
         # For tmux the resume_handle is stable from construction (= session
@@ -4560,6 +4567,10 @@ class TmuxSession(TransportReplacementMixin):
         # ``_has_completed_turn = True``. force_restart / attempt_reconnect
         # both flow through here, so this is the structural reset point.
         self._has_completed_turn = False
+        # The previous pane's Stop hook can still report. Reset before the
+        # process starts, so a bind that beats ``_start_tailer`` is kept.
+        self._harness_report = None
+        self._pane_session_id = ""
         # A deferred live /effort armed against the PREVIOUS REPL is moot:
         # the fresh launch carries the stashed override via --effort, and
         # typing into the new pane's splash phase would get eaten anyway.
@@ -6066,6 +6077,36 @@ class TmuxSession(TransportReplacementMixin):
         if self._tailer is not None:
             self._tailer.wake()
 
+    def record_harness_report(
+        self, *, session_id: str, model: object, window: object, agent_id: str = "",
+    ) -> None:
+        """Keep the model and window Claude Code (2.1.345+) reported for this pane.
+
+        Only a complete report from the main thread of the conversation bound
+        since this pane was launched counts; anything else changes nothing.
+        """
+        size = _coerce_window(window)
+        if (
+            self._trace_transport_kind != "tmux_claude"
+            or self._config.provider_url
+            or self._config.provider_key
+            or agent_id.strip()
+            or not session_id.strip()
+            or session_id.strip() != self._pane_session_id
+            or not isinstance(model, str)
+            or not model.strip()
+            or not size
+        ):
+            return
+        self._harness_report = (model, size, self._config.model_changes)
+
+    def _reported_model_and_window(self) -> tuple[str, int]:
+        """The last report, or ``("", 0)`` once the configured model changed."""
+        if self._harness_report is None:
+            return "", 0
+        model, window, model_changes = self._harness_report
+        return (model, window) if model_changes == self._config.model_changes else ("", 0)
+
     def set_transcript_ownership(self, projects: set[Path]) -> None:
         """Apply caller-derived ownership to current and future Claude tailers."""
         self._transcript_ownership = frozenset(projects)
@@ -6198,6 +6239,9 @@ class TmuxSession(TransportReplacementMixin):
         ):
             self._low_auto_compaction_session = requested_session_id
         self._bound_transcript_session_id = requested_session_id
+        if self._pane_session_id != requested_session_id:
+            self._pane_session_id = requested_session_id
+            self._harness_report = None
         if not self._session_ready_event.is_set():
             self._session_ready_event.set()
             _log(f"tmux[{self.agent_name}]: session-ready gate opened (SessionStart hook)")
@@ -6429,7 +6473,13 @@ class TmuxSession(TransportReplacementMixin):
     _RESTART_TOKENS_CAP_1M = 400_000
 
     def _raw_max_tokens_for_model(self) -> int:
-        """Return the model's **raw** context-window cap (no buffer).
+        """A delayed Stop report must never raise the built-in window estimate."""
+        guess = self._guessed_raw_max_tokens()
+        _, window = self._reported_model_and_window()
+        return min(guess, window) if window else guess
+
+    def _guessed_raw_max_tokens(self) -> int:
+        """Return the model's **raw** context-window cap (no buffer) by name.
 
         Mirrors ``api._streaming_context_info``'s 1M-model logic: models
         listed in ``_1M_MODELS`` cap at 1M tokens; everything else 200k.
@@ -6827,6 +6877,7 @@ class TmuxSession(TransportReplacementMixin):
         total = self._current_total_tokens()
         max_tokens = self._max_tokens_for_model()
         raw_max_tokens = self._raw_max_tokens_for_model()
+        reported_model, reported_window = self._reported_model_and_window()
         pct = (total / max_tokens * 100.0) if max_tokens > 0 else 0.0
 
         # Categories breakdown reflects the *current* context window
@@ -6870,6 +6921,8 @@ class TmuxSession(TransportReplacementMixin):
             "mcp_tools": [],
             "auto_compact_degraded": self._low_auto_compaction_session
             == (self._bound_transcript_session_id or self.id),
+            "reported_model": reported_model,
+            "reported_context_window": reported_window,
         }
 
     def _on_transcript_usage(self, usage: dict) -> None:

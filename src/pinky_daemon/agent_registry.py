@@ -1211,7 +1211,8 @@ def _tmux_wake_hook_source(agent_name: str) -> str:
 Notifies the daemon that the model turn has ended so the response
 tailer can read up-to-EOF on the transcript file without waiting for
 the fallback poll. No-op for non-tmux runtimes (daemon returns 200
-session: None).
+session: None). Also passes on the model and context window size that
+Claude Code 2.1.345+ reports, and nothing else from the payload.
 """
 import hashlib, hmac, base64, time, urllib.request, json, os, sys
 
@@ -1232,14 +1233,21 @@ payload = f"{{agent}}\\nPOST\\n{{path}}\\n{{ts}}".encode()
 digest = hmac.new(secret.encode(), payload, hashlib.sha256).digest()
 sig = base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
+body = {{
+    "event": "stop_hook_summary",
+    "session_id": payload_in.get("session_id", ""),
+    "agent_id": payload_in.get("agent_id", ""),
+    "agent_type": payload_in.get("agent_type", ""),
+}}
+window = payload_in.get("context_window")
+if payload_in.get("model"):
+    body["model"] = payload_in["model"]
+if isinstance(window, dict) and window.get("context_window_size"):
+    body["context_window_size"] = window["context_window_size"]
+
 req = urllib.request.Request(
     os.environ.get("PINKY_DAEMON_URL", "http://localhost:8888").rstrip("/") + path,
-    data=json.dumps({{
-        "event": "stop_hook_summary",
-        "session_id": payload_in.get("session_id", ""),
-        "agent_id": payload_in.get("agent_id", ""),
-        "agent_type": payload_in.get("agent_type", ""),
-    }}).encode(),
+    data=json.dumps(body).encode(),
     method="POST",
 )
 req.add_header("Content-Type", "application/json")
@@ -3127,8 +3135,12 @@ except Exception as exc:
                         {
                             "matcher": ".*",
                             "hooks": [
+                                # The shell already turns a script failure into
+                                # exit 2; onFailure also covers a hook that Claude
+                                # Code times out or cannot start.
                                 {"type": "command", "command": policy_cmd,
-                                 "timeout": TOOL_POLICY_HOOK_TIMEOUT_SEC},
+                                 "timeout": TOOL_POLICY_HOOK_TIMEOUT_SEC,
+                                 "onFailure": "block"},
                                 {"type": "command", "command": working_cmd},
                                 {"type": "command", "command": verify_cmd},
                                 # Task #93: tool-use start (no-op for non-tmux).
@@ -3298,7 +3310,7 @@ except Exception as exc:
 
         changed |= AgentRegistry._merge_hook_into_event(
             hooks, "PreToolUse", needle=str(policy_path), command=policy_cmd,
-            timeout=TOOL_POLICY_HOOK_TIMEOUT_SEC,
+            timeout=TOOL_POLICY_HOOK_TIMEOUT_SEC, on_failure="block",
         )
 
         if changed:
@@ -3316,6 +3328,7 @@ except Exception as exc:
     @staticmethod
     def _merge_hook_into_event(
         hooks: dict, event: str, *, needle: str, command: str, timeout: int | None = None,
+        on_failure: str | None = None,
     ) -> bool:
         """Repair fixed-form managed hooks and coalesce copies around a match-all matcher.
 
@@ -3354,6 +3367,8 @@ except Exception as exc:
             wanted = {"type": "command", "command": command}
             if timeout is not None:
                 wanted["timeout"] = timeout
+            if on_failure is not None:
+                wanted["onFailure"] = on_failure
             if all(hook.get(key) == value for key, value in wanted.items()):
                 return False
             hook.update(wanted)

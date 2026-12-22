@@ -4689,6 +4689,16 @@ def create_api(
 
         return _on_stream_event
 
+    from pinky_daemon.login_expiry import LoginExpiryMonitor
+
+    def _allow_login_check(agent):
+        if (hold := _storage_hold_for(agent.name)) and hold["held"]:
+            return False
+        url, key, _ = _resolve_agent_provider(agent)
+        return not (url or key)
+
+    login_expiry = LoginExpiryMonitor(agents, _broker_send, allowed=_allow_login_check)
+
     async def _on_auth_failure(agent_name: str, error: str) -> None:
         """Streaming-session hook: record an auth failure and alert the operator.
 
@@ -9945,6 +9955,17 @@ npm run build</pre>
             # tailer start picks up where we left off.
             return {"ok": True, "agent": name, "session": None}
 
+        # Before the wake, so this turn's gauge already uses the report.
+        report = getattr(session, "record_harness_report", None)
+        if callable(report):
+            try:
+                report(
+                    session_id=req.session_id, agent_id=req.agent_id,
+                    model=req.model, window=req.context_window_size,
+                )
+            except Exception as e:
+                _log(f"api: transport_wake record_harness_report raised for {name}: {e}")
+
         # Duck-typed dispatch: only tmux currently exposes notify_tail.
         notify = getattr(session, "notify_tail", None)
         if callable(notify):
@@ -13785,6 +13806,8 @@ npm run build</pre>
                 "categories": ctx.get("categories", []),
                 "mcp_tools": ctx.get("mcp_tools", []),
                 "auto_compact_degraded": ctx.get("auto_compact_degraded", False),
+                "reported_model": ctx.get("reported_model", ""),
+                "reported_context_window": ctx.get("reported_context_window", 0),
             }
 
         return {
@@ -16634,11 +16657,17 @@ npm run build</pre>
         )
         app.state.db_permission_sweep_task = asyncio.create_task(app.state.db_permission_sweep.run())
 
+        app.state.login_expiry_task = asyncio.create_task(login_expiry.run())
+
     @app.on_event("shutdown")
     async def on_shutdown():
         """Stop scheduler, autonomy, broker pollers, and streaming sessions on shutdown."""
         if app.state.relay_receiver is not None:
             await app.state.relay_receiver.close()
+        expiry_task = getattr(app.state, "login_expiry_task", None)
+        if expiry_task is not None:
+            expiry_task.cancel()
+            await asyncio.gather(expiry_task, return_exceptions=True)
         permission_task = getattr(app.state, "db_permission_sweep_task", None)
         if permission_task is not None:
             permission_task.cancel()
@@ -16800,6 +16829,10 @@ npm run build</pre>
         except Exception as e:
             _log(f"admin/watchdog: auth_tracker.status raised: {e}")
             out["auth_status"] = {"status": "unknown", "error": str(e)}
+        out["login_expires_at"] = {
+            a.name: end for a in agents.list(enabled_only=True)
+            if (end := login_expiry.expires_at(a))
+        }
         # #104: per-class non-auth alert trackers (billing_error, rate_limit).
         transport_status: dict[str, dict] = {}
         for et, tracker in transport_failure_trackers.items():
@@ -18139,6 +18172,7 @@ npm run build</pre>
             "role": agent.role,
             "session": session_info,
             "legacy_session": legacy_session,
+            "login_expires_at": login_expiry.expires_at(agent),
             "heartbeat": heartbeat_info,
             "tasks": task_info,
             "autonomy": {

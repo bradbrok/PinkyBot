@@ -542,6 +542,8 @@
   },
   "agents": {
     "title": "エージェント",
+    "login_expires": "Claude のログイン有効期限",
+    "login_expired": "Claude のログイン期限切れ",
     "new_agent": "新規エージェント",
     "no_agents": "登録済みのエージェントはありません。上記から作成してください。",
     "configure": "設定",

@@ -36,9 +36,11 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from pinky_daemon.auth import build_internal_auth_headers, resolve_request_signing_secret
 from pinky_daemon.isolated_policy import isolated_read_refusal
+from pinky_daemon.mcp_reads import offload_read_tools
 from pinky_daemon.shared_mcp import (
     LazyAgentName,
     record_mcp_success,
@@ -243,7 +245,7 @@ def create_server(
                 f"{result.get('cron', '')} ({result.get('timezone', '')})."
             )
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_my_schedules() -> str:
             """List all your cron schedules with status, fire and delivery times."""
             result = _api("GET", f"/agents/{agent_name}/schedules?enabled_only=false")
@@ -262,7 +264,7 @@ def create_server(
                 lines.append(f"#{s['id']} [{status}] {s['name']}: {s['cron']} — {s.get('prompt', '')[:80]} ({last_str}, {delivered_str})")
             return "\n".join(lines)
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_schedule(schedule_id: int) -> str:
             """Return the full record of one of your own wake schedules as JSON.
 
@@ -383,7 +385,7 @@ def create_server(
             return f"Failed to save context: {result['error']}"
         return "Context saved. You'll see this when you wake up."
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def load_my_context() -> str:
         """Restore working state from before last restart/sleep. Call on wake-up to pick up where you left off."""
         result = _api("GET", f"/agents/{agent_name}/context")
@@ -419,7 +421,7 @@ def create_server(
 
     # ── Task Management ────────────────────────────────────
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def get_next_task(agent_name_override: str = "") -> str:
         """Get your highest-priority unblocked task. Respects blocked_by dependencies."""
         target = agent_name_override or agent_name
@@ -461,7 +463,7 @@ def create_server(
             f"{project_str}"
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def get_task(task_id: int) -> str:
         """Return the full record of one task you can see as JSON.
 
@@ -625,7 +627,7 @@ def create_server(
     def _register_presentations_tools():
         # ── Presentations ──────────────────────────────────────
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_presentation_template(variant: str = "default") -> str:
             """Get the branded HTML/CSS template shell for a new presentation.
             Call before create_presentation(). Variants: default, minimal, figma, stitch.
@@ -1124,7 +1126,7 @@ def create_server(
                 f"View at: /p/{result['share_token']}"
             )
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_presentations(limit: int = 20) -> str:
             """List recent presentations in the gallery."""
             result = _api("GET", f"/presentations?limit={limit}")
@@ -1144,7 +1146,7 @@ def create_server(
 
     # ── Health & Status ────────────────────────────────────
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def who_am_i() -> str:
         """Check your identity, model, session ID, context usage, and groups."""
         agent_info = _api("GET", f"/agents/{agent_name}")
@@ -1188,7 +1190,7 @@ def create_server(
 
         return "\n".join(parts)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def get_owner_profile() -> str:
         """Get your owner's profile — name, timezone, pronouns, communication style, languages."""
         result = _api("GET", "/settings/owner-profile")
@@ -1269,6 +1271,13 @@ def create_server(
                 model = ctx.get("model", "")
                 model_str = f" [{model}]" if model else ""
                 parts.append(f"Context: {pct:.1f}% ({total:,}/{max_t:,} tokens){model_str}")
+                reported_model = ctx.get("reported_model", "")
+                reported_window = ctx.get("reported_context_window", 0)
+                if reported_model or reported_window:
+                    parts.append(
+                        f"  Claude Code reports: model {reported_model or 'unknown'} | "
+                        f"window {reported_window:,} tokens"
+                    )
                 categories = ctx.get("categories", [])
                 if categories:
                     parts.append("  Breakdown: " + " | ".join(
@@ -1451,7 +1460,7 @@ def create_server(
                 return f"Failed to submit review: {result['error']}"
             return f"Review submitted for brief {brief_id}: {verdict}"
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_my_research_assignments() -> str:
             """See your research assignments, review duties, and open topics to claim."""
             all_topics = _api("GET", "/research")
@@ -1539,7 +1548,7 @@ def create_server(
                 return f"Failed to publish: {result['error']}"
             return f"Published topic [{topic_id}]. Brief is now final."
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_research_topics(
             status: str = "",
             limit: int = 20,
@@ -1567,7 +1576,7 @@ def create_server(
                 )
             return "\n".join(lines)
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_research_detail(topic_id: int) -> str:
             """Get full detail on a research topic — briefs, reviews, and metadata."""
             result = _api("GET", f"/research/{topic_id}")
@@ -1747,7 +1756,7 @@ def create_server(
             "transferred_path": result.get("transferred_path", ""),
         })
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def list_agents() -> str:
         """List all other agents and their online status."""
         result = _api("GET", "/agents")
@@ -1785,12 +1794,12 @@ def create_server(
             parts.append(line)
         return "\n".join(parts) if parts else "No other agents found."
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def check_inbox(unread_only: bool = True, limit: int = 20) -> str:
         """Deprecated compatibility tool; agent messages are delivered live only."""
         return "Agent inbox deprecated — messages are delivered live only; nothing queued."
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def agent_status(name: str) -> str:
         """Check if a specific agent is online. Shows presence and last seen time."""
         result = _api("GET", f"/agents/{name}/presence")
@@ -1811,7 +1820,7 @@ def create_server(
 
     # ── Conversation History Search ───────────────────────
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def search_history(query: str, context_messages: int = 3) -> str:
         """Search past conversation messages by keyword."""
         # Search across all agent sessions via the agent chat-history endpoint
@@ -1837,7 +1846,7 @@ def create_server(
 
     # ── Skill Management ──────────────────────────────────
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def list_my_skills() -> str:
         """List your currently equipped skills."""
         result = _api("GET", f"/agents/{agent_name}/skills")
@@ -1871,7 +1880,7 @@ def create_server(
         except Exception:
             return 0
 
-    @mcp.tool(meta=LOAD_SKILL_RESULT_META)
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), meta=LOAD_SKILL_RESULT_META)
     def load_skill(skill_name: str, section: str = "") -> str:
         (
             "Load a skill's instructions. Usually returns the whole skill. If your agent has a "
@@ -1896,7 +1905,7 @@ def create_server(
         return render_section(skill_name, desc, directive, section)
 
     def _register_skill_admin_tools():
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_available_skills(category: str = "") -> str:
             """Browse self-assignable skills you don't have yet."""
             params = "self_assignable=true"
@@ -2524,7 +2533,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 )
             return f"Trigger '{name}' created (id={t['id']}, type={t['trigger_type']})."
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         async def list_triggers() -> str:
             """List all triggers assigned to this agent."""
             result = await _api_async("GET", f"/agents/{agent_name}/triggers")
@@ -2638,7 +2647,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 f"Path: {source.get('file_path', '?')}"
             )
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def kb_search(query: str, scope: str = "all") -> str:
             """Search the knowledge base. scope: all | raw | wiki."""
             params = urllib.parse.urlencode({
@@ -2662,7 +2671,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                     lines.append(f"   {r['snippet'][:200]}")
             return "\n".join(lines)
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def kb_get_wiki(topic: str) -> str:
             """Get a wiki page by slug (e.g. "topics/llm-knowledge-bases")."""
             topic_path = urllib.parse.quote(topic, safe="/")
@@ -2677,7 +2686,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 return f"Wiki page '{topic}' exists but has no content."
             return content
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def kb_stats() -> str:
             """Get KB overview — source count, wiki count, top tags, last activity."""
             result = _api("GET", "/kb/stats")
@@ -2797,7 +2806,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
     def _register_extras_tools():
         # ── Extras: rarely-used tools gated for tool count reduction ──
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_attribution() -> str:
             """Get the attribution footer for GitHub issues/PRs (e.g. "🤖 Opened by <display name>")."""
             agent_info = _api("GET", f"/agents/{agent_name}")
@@ -2843,7 +2852,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 f"Task: {task[:100]}{'...' if len(task) > 100 else ''}"
             )
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_agent_card(name: str) -> str:
             """See another agent's capabilities, role, model, and groups."""
             result = _api("GET", f"/agents/{name}/card")
@@ -2904,7 +2913,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
             })
             return json.dumps(result)
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_voice_calls(
             direction: str = "",
             status: str = "",
@@ -2927,7 +2936,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
             result = _api("GET", f"/api/voice/sessions?{qs}")
             return json.dumps(result)
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_call_requests(
             state: str = "",
             limit: int = 20,
@@ -3059,7 +3068,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 parts.append(f"Metadata updated: {', '.join(meta.keys())}")
             return "\n".join(parts)
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def get_app_source(app_id: int) -> str:
             """Get the current HTML source of an app for reading or incremental editing.
 
@@ -3079,7 +3088,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 f"---\n{html}"
             )
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def list_apps(
             status: str = "",
             tag: str = "",
@@ -3129,7 +3138,7 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
                 return f"Failed to delete app #{app_id}: {result['error']}"
             return f"App #{app_id} deleted."
 
-        @mcp.tool()
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def app_url(app_id: int) -> str:
             """Get the public sharing URL for an app.
 
@@ -3187,4 +3196,5 @@ description: Auto-generated from task completion. {task_description[:120].rstrip
     if "apps" in tool_gates:
         _register_apps_tools()
 
+    offload_read_tools(mcp)
     return mcp

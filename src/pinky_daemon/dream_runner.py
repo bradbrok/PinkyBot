@@ -116,8 +116,7 @@ _DREAM_ALLOWED_TOOLS = [
 # Keeps the dream prompt under a reasonable context budget.
 _MAX_HISTORY_CHARS = 200_000
 
-# Bare alias only: dated Haiku 4.5 snapshots return 404 from Anthropic.
-_KG_EXTRACTION_MODEL_DEFAULT = "claude-haiku-4-5"
+_KG_EXTRACTION_MODEL_DEFAULT = "claude-haiku-5-5"
 
 # A single empty night can be legitimate. Three in a row is operationally
 # significant and should no longer hide behind the report-extraction fallback.
@@ -2556,28 +2555,24 @@ class DreamRunner:
                 model = ""
         if not model:
             model = os.environ.get("KG_EXTRACTION_MODEL", "").strip()
-        if not model:
-            model = _KG_EXTRACTION_MODEL_DEFAULT
+        # Explicit overrides keep the previous request shape, even when an
+        # operator names the same model as the built-in default.
+        use_default = not model
 
-        # 30s was too short once #686 raised max_tokens 2048->8192: the heaviest
-        # reflections now generate longer responses that blew past it, losing
-        # ~34% of a rotation to "read operation timed out" (#172). 90s
-        # comfortably covers a heavy single reflection's output; transient
-        # failures are retried below with a short backoff.
+        # The higher output limit compensates for tokenization of the same
+        # triples. Keep the per-read timeout and bounded retries from #172.
         read_timeout = 90
         max_attempts = 3  # 1 initial try + 2 retries
 
         def call_llm(prompt: str) -> str:
-            # 2048 was too low: reflections with many triples overflowed it, the
-            # JSON array was truncated mid-output, and the whole reflection's
-            # triples were dropped on parse. 8192 leaves ample room for a single
-            # reflection's triples; parse_llm_response also salvages partial
-            # arrays as defense-in-depth if a response still overflows.
-            body = json.dumps({
-                "model": model,
-                "max_tokens": 8192,
+            payload = {
+                "model": model or _KG_EXTRACTION_MODEL_DEFAULT,
+                "max_tokens": 11000 if use_default else 8192,
                 "messages": [{"role": "user", "content": prompt}],
-            })
+            }
+            if use_default:
+                payload["thinking"] = {"type": "disabled"}
+            body = json.dumps(payload)
             req = urllib.request.Request(
                 "https://api.anthropic.com/v1/messages",
                 data=body.encode(),
@@ -2591,7 +2586,10 @@ class DreamRunner:
                 try:
                     with urllib.request.urlopen(req, timeout=read_timeout) as resp:
                         data = json.loads(resp.read().decode())
-                        # Extract text from content blocks
+                        reason = data.get("stop_reason")
+                        if reason in ("refusal", "max_tokens"):
+                            _log(f"dream-runner: KG stop_reason={reason}")
+                        # The extractor salvages complete triples from truncated arrays.
                         for block in data.get("content", []):
                             if block.get("type") == "text":
                                 return block["text"]

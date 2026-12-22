@@ -1,5 +1,7 @@
 """Catalog discovery and skill reads respect the signed caller's read boundary."""
 
+import inspect
+
 import pytest
 
 from tests.isolated_policy_support import daemon as daemon
@@ -253,7 +255,7 @@ def test_available_skill_tool_renders_the_projected_rows(catalog, monkeypatch, c
     tool = next(tool for tool in server._tool_manager.list_tools()
                 if tool.name == "list_available_skills")
     try:
-        result = tool.fn(category="fixtures")
+        result = inspect.unwrap(tool.fn)(category="fixtures")
     finally:
         client.close()
     assert calls == [("GET", f"/agents/{caller}/skills/available?self_assignable=true&category=fixtures")]
