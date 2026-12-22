@@ -275,6 +275,7 @@ from pinky_daemon.sessions import (
     SessionState,
     SessionType,
     is_purgeable_legacy_session,
+    resolved_runtime,
 )
 from pinky_daemon.shared_mcp import (
     SHARED_MCP_HOST,
@@ -4092,12 +4093,8 @@ def create_api(
     def _rebuild_enabled() -> bool:
         return os.environ.get("PINKY_SESSION_CLASS_REBUILD", "0") == "1"
 
-    def _resolved_runtime(agent):
-        runtime = (getattr(agent, "runtime", "") or "").strip()
-        return runtime or ("codex_cli" if (agent.provider_url or "").strip() == "codex_cli" else "claude_sdk")
-
     def _runtime_transport(agent):
-        runtime = _resolved_runtime(agent)
+        runtime = resolved_runtime(agent)
         transport = (getattr(agent, "transport", "") or "sdk").strip() or "sdk"
         if runtime == "opencode":
             if os.environ.get("PINKY_ENABLE_OPENCODE", "0") == "1":
@@ -4130,7 +4127,7 @@ def create_api(
 
     def _effective_launch_model(agent):
         url, key, provider_model = _resolve_agent_provider(agent)
-        runtime = _resolved_runtime(agent)
+        runtime = resolved_runtime(agent)
         model = (agent.model or provider_model if runtime == "codex_cli" and
                  not (agent.provider_ref or "").strip() else provider_model or agent.model)
         return ("codex_cli" if runtime == "codex_cli" else url), key, model
@@ -4198,7 +4195,9 @@ def create_api(
                 agent_name, skills, agent_registry=reader, stored=agent.disallowed_tools,
             )
 
-    def _refresh_streaming_launch_config(agent_name: str, ss) -> None:
+    def _refresh_streaming_launch_config(
+        agent_name: str, ss, *, live_model: str | None = None,
+    ) -> None:
         """Refresh process-launch settings on a retained session object.
 
         Reconnect paths reuse the object in ``broker._streaming``.  Without
@@ -4210,11 +4209,15 @@ def create_api(
             raise RuntimeError(f"Agent '{agent_name}' is missing or disabled")
 
         provider_url, provider_key, model = _effective_launch_model(agent)
+        if live_model is not None:
+            # Match the live control even when a provider supplies a default model.
+            model = live_model
         effort = agent.thinking_effort or "medium"
         if ss._config.model != model:
             ss._reported_context_max_tokens = 0
         ss._config.model = model
         ss._config.fallback_model = agent.fallback_model
+        ss._config.runtime = resolved_runtime(agent)
         ss._config.provider_url = provider_url
         ss._config.provider_key = provider_key
         ss._config.thinking_effort = effort
@@ -4523,7 +4526,7 @@ def create_api(
                 commit
                 and agent
                 and (
-                    _resolved_runtime(agent) == "codex_cli"
+                    resolved_runtime(agent) == "codex_cli"
                     or WatchdogConfig.from_raw(
                         getattr(agent, "watchdog_config", None)
                     ).mcp_recover
@@ -4538,7 +4541,7 @@ def create_api(
                     "confirm your MCP transport re-bound to the current gateway, "
                     "then continue normally. Do not mention this unless it fails."
                 )
-                if _resolved_runtime(agent) == "codex_cli":
+                if resolved_runtime(agent) == "codex_cli":
                     probe_directive += " " + MCP_ATTACH_FAILURE_PROTOCOL
                 wake_ctx = (
                     f"{probe_directive}\n\n{wake_ctx}" if wake_ctx else probe_directive
@@ -5281,6 +5284,7 @@ def create_api(
             label=label,
             model=effective_model,
             fallback_model=agent.fallback_model,
+            runtime=runtime,
             working_dir=work_dir,
             allowed_tools=effective_tools,
             disallowed_tools=effective_disallowed,
@@ -5761,6 +5765,17 @@ def create_api(
         if hasattr(ss, "_pending_resume_handle_update"):
             ss._pending_resume_handle_update = ""
 
+    def _require_safe_implicit_replacement(name, old):
+        queue = getattr(old, "_message_queue", None)
+        busy = (old.state in {TransportSessionState.BOOTING, TransportSessionState.RECONNECTING}
+                or getattr(old, "_processing", False) or getattr(old, "_inflight", None)
+                or getattr(old, "_pending_chats", None)
+                or getattr(old, "_inflight_metas", None)
+                or getattr(old, "_inflight_turn", None)
+                or (queue is not None and not queue.empty()))
+        if busy or not _get_streaming_restart_guard(name, old)["restart_safe"]:
+            raise HTTPException(409, "Session replacement must wait for a safe idle boundary")
+
     async def _replace_session_locked(name, label, old, *, reason, implicit=False, launch_agent=None, updates=None):
         if (hold := _storage_hold_for(name)) and hold["held"]:
             raise _storage_hold_error(hold)
@@ -5770,15 +5785,7 @@ def create_api(
         _check_session_label(name, label, agent=launch_agent if launch_agent is not None else agent)
         _expected_session_class(agent)
         if implicit:
-            queue = getattr(old, "_message_queue", None)
-            busy = (old.state in {TransportSessionState.BOOTING, TransportSessionState.RECONNECTING}
-                    or getattr(old, "_processing", False) or getattr(old, "_inflight", None)
-                    or getattr(old, "_pending_chats", None)
-                    or getattr(old, "_inflight_metas", None)
-                    or getattr(old, "_inflight_turn", None)
-                    or (queue is not None and not queue.empty()))
-            if busy or not _get_streaming_restart_guard(name, old)["restart_safe"]:
-                raise HTTPException(409, "Session replacement must wait for a safe idle boundary")
+            _require_safe_implicit_replacement(name, old)
         await _settle_startup_debt(name, label)
         original_fingerprint = copy.deepcopy(_launch_fingerprint(agent))
         candidate = await _prepare_streaming_session(name, label=label, agent_snapshot=launch_agent)
@@ -8043,6 +8050,7 @@ npm run build</pre>
             session_id=worker_id,
             model=_clone_provider_model or agent.model,
             fallback_model=agent.fallback_model,
+            runtime=resolved_runtime(agent),
             soul=agent.soul,
             working_dir=main_session.working_dir,
             allowed_tools=agent.allowed_tools or None,
@@ -13456,7 +13464,8 @@ npm run build</pre>
     async def set_streaming_model(name: str, req: SetModelRequest):
         """Change the model on a running streaming session.
 
-        SDK sessions: if the context window class changes (200k ↔ 1M) the
+        A different launch-only fallback requires a guarded relaunch with resume.
+        Otherwise, for SDK sessions, if the context window class changes (200k ↔ 1M) the
         session is saved + restarted, else hot-swapped via the SDK's
         ``set_model`` control. Tmux sessions have no ``_client`` — they
         hot-swap by typing the interactive ``/model`` into the REPL (the
@@ -13496,6 +13505,37 @@ npm run build</pre>
         if not ss:
             raise HTTPException(404, f"No streaming session for '{name}'")
         client = getattr(ss, "_client", None)
+
+        # Only Claude transports record a launch flag. A config refresh can
+        # change the stored setting without changing the running process.
+        launched = getattr(ss, "_launched_fallback_model", None)
+        if launched is not None and ss.state == TransportSessionState.CONNECTED:
+            from pinky_daemon.fallback_model import resolve_fallback_model
+
+            if not req.model.strip():
+                raise HTTPException(400, "Model cannot be blank")
+            agent = agents.get(name)
+            if not agent or not agent.enabled:
+                raise HTTPException(409, "Agent missing or disabled")
+            url, key, _ = _effective_launch_model(agent)
+            fallback = resolve_fallback_model(
+                agent.fallback_model, req.model, runtime=resolved_runtime(agent),
+                provider_url=url, provider_key=key,
+            )
+            if fallback != launched:
+                _require_safe_implicit_replacement(name, ss)
+
+                def configure_fallback_change():
+                    # Keep the SDK resume handle and tmux's normal --continue policy.
+                    agents.register(name, model=req.model)
+                    _refresh_streaming_launch_config(name, ss, live_model=req.model)
+
+                await _restart_compatible(
+                    name, ss, configure=configure_fallback_change, reason="model_change",
+                )
+                return {"updated": True, "agent": name, "model": req.model,
+                        "restarted": True, "applied": "restarted",
+                        "restart_reason": "fallback_change"}
 
         # Tmux path — interactive /model, no client, no forced restart.
         apply_model_live = getattr(ss, "apply_model_live", None)
@@ -13600,7 +13640,10 @@ npm run build</pre>
             except Exception as e:
                 raise HTTPException(500, f"Failed to set model: {e}")
 
-            # Persist only after the live session actually switched
+            # Keep automatic reconnects on the model accepted by the SDK.
+            if ss._config.model != req.model:
+                ss._reported_context_max_tokens = 0
+                ss._config.model = req.model
             agents.register(name, model=req.model)
             return {"updated": True, "agent": name, "model": req.model,
                     "restarted": False, "applied": "live"}
@@ -14496,6 +14539,7 @@ npm run build</pre>
             session_id=session_id,
             model=_spawn_provider_model or agent.model,
             fallback_model=agent.fallback_model,
+            runtime=resolved_runtime(agent),
             soul=agent.soul,
             working_dir=str(work_dir),
             allowed_tools=agent.allowed_tools or None,

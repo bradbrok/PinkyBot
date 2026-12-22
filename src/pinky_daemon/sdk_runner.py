@@ -35,6 +35,7 @@ class SDKRunnerConfig:
 
     # Model selection
     model: str | None = None
+    runtime: str = field(default="claude_sdk", kw_only=True)
     fallback_model: str = ""  # Agent setting (auto, off or a model id), resolved per run
 
     # MCP servers (dict of name -> config, or an explicit --mcp-config path)
@@ -156,7 +157,7 @@ class SDKRunner:
             options.model = self._config.model
 
         fallback_model = resolve_fallback_model(
-            self._config.fallback_model, self._config.model,
+            self._config.fallback_model, self._config.model, runtime=self._config.runtime,
             provider_url=self._config.provider_url, provider_key=self._config.provider_key,
         )
         if fallback_model:

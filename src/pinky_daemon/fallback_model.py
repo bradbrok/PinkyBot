@@ -38,17 +38,35 @@ def _family_version(model_id: str) -> tuple[str, int, int]:
 
 
 def _newest(rows: list[dict]) -> dict | None:
-    return max(rows, key=lambda row: _family_version(row["model_id"]), default=None)
+    if not rows:
+        return None
+    newest = max(_family_version(row["model_id"]) for row in rows)
+    matches = [row for row in rows if _family_version(row["model_id"]) == newest]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _find(model: str, rows: list[dict]) -> dict | None:
-    """Return the catalog row for a model id, or for an alias its family's newest active one."""
+    """Resolve identity before checking rates so a broken row cannot change the main model."""
+    if model in {"opus", "sonnet", "haiku"}:
+        return _newest([
+            row for row in rows
+            if row["active"] and _family_version(row["model_id"])[0] == model
+        ])
     match = _CLAUDE_ID.fullmatch(model)
-    if match:
-        return next((row for row in rows if row["model_id"] == match[1]), None)
-    return _newest([
-        row for row in rows if row["active"] and _family_version(row["model_id"])[0] == model
-    ])
+    if not match:
+        return None
+    matches = [row for row in rows if row["model_id"] == model]
+    if not matches:
+        matches = [
+            row for row in rows
+            if (other := _CLAUDE_ID.fullmatch(row["model_id"])) and other[1] == match[1]
+        ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _known_window(row: dict) -> bool:
+    window = row.get("context_window")
+    return type(window) is int and window > 0
 
 
 def _dearer(row: dict, main: dict) -> bool:
@@ -56,7 +74,8 @@ def _dearer(row: dict, main: dict) -> bool:
 
 
 def resolve_fallback_model(
-    setting: str | None, main_model: str | None, *, provider_url: str = "", provider_key: str = "",
+    setting: str | None, main_model: str | None, *, runtime: str = "claude_sdk",
+    provider_url: str = "", provider_key: str = "",
 ) -> str:
     """Return the ``--fallback-model`` value for a launch, or "" for none.
 
@@ -66,7 +85,9 @@ def resolve_fallback_model(
     setting = (setting or OFF).strip()
     main_model = (main_model or "").strip()
     custom = bool(provider_url or provider_key)
-    if setting == OFF or provider_url == "codex_cli" or (custom and setting == AUTO):
+    if runtime != "claude_sdk" or setting == OFF or provider_url == "codex_cli":
+        return ""
+    if custom and setting == AUTO:
         return ""
     if not main_model:
         # A launch without --model resumes on the model the session was saved
@@ -80,18 +101,21 @@ def resolve_fallback_model(
     if custom:
         return setting  # The endpoint owns its model names; the catalog does not apply.
 
-    rows = [row for row in list_provider_models("anthropic")
-            if _family_version(row["model_id"])[0] and not incoherent_fields(row)]
+    rows = list_provider_models("anthropic")
     main = _find(base, rows)
     if setting != AUTO:
         chosen = _find(strip_tier(setting), rows)
         if main and chosen:
             if chosen is main:
                 return ""
-            if _dearer(chosen, main):
+            if (not incoherent_fields(chosen) and not incoherent_fields(main)
+                    and _dearer(chosen, main)):
                 _log(f"fallback model {setting} costs more than {main_model}")
+            if (_known_window(chosen) and _known_window(main)
+                    and chosen["context_window"] < main["context_window"]):
+                _log(f"fallback model {setting} has a smaller context window than {main_model}")
         return setting
-    if main is None:
+    if main is None or incoherent_fields(main) or not _known_window(main):
         return ""
     family, *version = _family_version(main["model_id"])
     fallback = _newest([
@@ -99,6 +123,7 @@ def resolve_fallback_model(
         if row["active"]
         and _family_version(row["model_id"])[0] == family
         and list(_family_version(row["model_id"])[1:]) < version
+        and not incoherent_fields(row) and _known_window(row)
         and row["context_window"] >= main["context_window"]
         and not _dearer(row, main)
     ])

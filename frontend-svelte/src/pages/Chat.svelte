@@ -1094,7 +1094,12 @@
         try {
             const result = await api('POST', `/agents/${activeAgent}/streaming/model`, { model: selectedModel });
             if (result.restarted) {
-                addLocalMessage({ role: 'system', content: `Model changed to ${selectedModel} \u2014 session restarted for new context window (${result.old_turns} turns saved)` });
+                const detail = result.restart_reason === 'fallback_change'
+                    ? 'session restarted to update the fallback model'
+                    : `session restarted for new context window (${result.old_turns} turns saved)`;
+                addLocalMessage({
+                    role: 'system', content: `Model changed to ${selectedModel} \u2014 ${detail}`,
+                });
                 await refreshChat();
                 await refreshSessions();
             } else if (result.applied === 'pending_restart') {

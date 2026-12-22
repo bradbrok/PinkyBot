@@ -4938,9 +4938,10 @@ class TmuxSession(TransportReplacementMixin):
         # Answers a turn when the main model is overloaded or unavailable. The
         # next turn, and every launch, goes back to --model.
         fallback_model = resolve_fallback_model(
-            self._config.fallback_model, self._config.model,
+            self._config.fallback_model, self._config.model, runtime=self._config.runtime,
             provider_url=self._config.provider_url, provider_key=self._config.provider_key,
         )
+        self._launched_fallback_model = fallback_model
         if fallback_model:
             parts.extend(["--fallback-model", fallback_model])
         # Thinking effort (#151). tmux historically never passed --effort, so a

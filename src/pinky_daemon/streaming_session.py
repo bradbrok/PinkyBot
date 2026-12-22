@@ -108,6 +108,7 @@ class StreamingSessionConfig:
     agent_name: str = ""
     label: str = "main"
     model: str = ""
+    runtime: str = field(default="claude_sdk", kw_only=True)
     fallback_model: str = ""  # Agent setting (auto, off or a model id), resolved at launch
     working_dir: str = "."
     allowed_tools: list[str] = field(default_factory=list)
@@ -513,7 +514,7 @@ class StreamingSession(TransportReplacementMixin):
             options.model = self._config.model
 
         fallback_model = resolve_fallback_model(
-            self._config.fallback_model, self._config.model,
+            self._config.fallback_model, self._config.model, runtime=self._config.runtime,
             provider_url=self._config.provider_url, provider_key=self._config.provider_key,
         )
         if fallback_model:
@@ -689,6 +690,7 @@ class StreamingSession(TransportReplacementMixin):
                 self._state_machine._state = SessionState.DEAD
             raise
 
+        self._launched_fallback_model = fallback_model
         # Land in CONNECTED. Cold-start goes through the matrix
         # (BOOTING → CONNECTED via BOOT_COMPLETE), keeping the cold-start
         # lifecycle a closed BOOT / BOOT_COMPLETE pair in audit logs.

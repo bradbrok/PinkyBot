@@ -9,10 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import claude_agent_sdk
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from pinky_daemon import runtime_model_catalog
 from pinky_daemon.agent_registry import AgentRegistry
+from pinky_daemon.api_models import CloneWorkerRequest, SetModelRequest, SpawnSessionRequest
 from pinky_daemon.fallback_model import resolve_fallback_model, validate_fallback_model
 from pinky_daemon.model_roster import load_bundled
 from pinky_daemon.sdk_runner import SDKRunner, SDKRunnerConfig
@@ -20,6 +22,7 @@ from pinky_daemon.session_store import SessionStore
 from pinky_daemon.sessions import SessionManager
 from pinky_daemon.streaming_session import StreamingSession, StreamingSessionConfig
 from pinky_daemon.tmux_session import TmuxSession
+from pinky_daemon.transport_state import SessionState
 from pinky_daemon.turn_response import TurnResponse
 from tests.isolated_policy_support import closure
 from tests.isolated_policy_support import daemon as daemon
@@ -96,6 +99,41 @@ def test_auto_picks_next_older_same_family_never_dearer(catalog, main, expected)
     assert resolve_fallback_model("auto", main) == expected
 
 
+def test_auto_prefers_exact_date_and_rejects_ambiguous_dates(monkeypatch):
+    dated = f"{MAIN}-20261221"
+    rows = [_row(MAIN), _row(dated, (1, 1, 0.1, 1, 1)), _row(OLDER)]
+    monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: rows)
+    assert resolve_fallback_model("auto", dated) == ""
+    assert resolve_fallback_model("auto", MAIN) == OLDER
+    assert resolve_fallback_model("auto", f"{MAIN}-20261220") == ""
+    rows.pop(0)
+    rows[0] = _row(dated)
+    assert resolve_fallback_model("auto", MAIN) == OLDER
+    rows.append(_row(f"{MAIN}-20261220"))
+    assert resolve_fallback_model("auto", MAIN) == ""
+    assert resolve_fallback_model("auto", "opus") == ""
+
+
+@pytest.mark.parametrize("invalid", [
+    {"input_price": None}, {"cached_input_price": -1}, {"context_window": 0},
+    {"context_window": None}, {"context_window": True},
+])
+def test_auto_does_not_skip_invalid_newest_row(monkeypatch, invalid):
+    newest = {**_row("claude-opus-6"), **invalid}
+    rows = [newest, _row(MAIN), _row(OLDER)]
+    monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: rows)
+    assert resolve_fallback_model("auto", "opus") == ""
+    assert resolve_fallback_model("auto", "claude-opus-6") == ""
+    newest["active"] = 0
+    assert resolve_fallback_model("auto", "opus") == OLDER
+
+
+def test_explicit_smaller_window_is_used_and_logged(catalog, capsys):
+    small = "claude-haiku-4-5"
+    assert resolve_fallback_model(small, MAIN) == small
+    assert "smaller context window" in capsys.readouterr().err
+
+
 def test_auto_rules_hold_for_every_model_in_the_shipped_catalog(tmp_path):
     registry = AgentRegistry(db_path=str(tmp_path / "agents.db"))
     runtime_model_catalog.bind_registry(registry)
@@ -160,6 +198,12 @@ def test_custom_provider_needs_an_explicit_id(catalog, provider):
 
 def test_codex_never_gets_a_claude_fallback(catalog):
     assert resolve_fallback_model(OLDER, "gpt-6-sol", provider_url="codex_cli") == ""
+
+
+@pytest.mark.parametrize("runtime", ["codex_cli", "opencode", "unknown", ""])
+def test_only_claude_runtime_can_have_a_fallback(catalog, runtime):
+    assert resolve_fallback_model("auto", MAIN, runtime=runtime) == ""
+    assert resolve_fallback_model(OLDER, MAIN, runtime=runtime, provider_url="custom") == ""
 
 
 def test_no_configured_main_model_means_no_fallback(catalog, capsys):
@@ -338,6 +382,138 @@ def test_worker_sessions_keep_the_setting_across_a_daemon_restart(tmp_path):
     finally:
         store.close()
         registry.close()
+
+
+@pytest.mark.parametrize("route", ["spawn", "clone", "restore"])
+@pytest.mark.parametrize("setting", ["auto", OLDER])
+async def test_codex_worker_never_passes_fallback(daemon, monkeypatch, route, setting):
+    d = daemon("off")
+    monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: ROWS)
+    d.agents.update("normal", runtime="codex_cli", provider_url="",
+                    model=MAIN, fallback_model=setting)
+    manager = d.app.state.manager
+    spawn = closure(d.app, "spawn_agent_session")
+    result = await spawn("normal", SpawnSessionRequest(session_type="main"))
+    session = manager.get(result["session"]["id"])
+    if route == "clone":
+        session._sdk_session_id = "transcript"
+        monkeypatch.setattr(claude_agent_sdk, "fork_session", lambda *a, **kw:
+                            SimpleNamespace(session_id="fork"))
+        monkeypatch.setattr(type(session), "send", AsyncMock())
+        clone = await closure(d.app, "clone_worker")("normal", CloneWorkerRequest(task="test"))
+        session = manager.get(clone["worker_session_id"])
+    elif route == "restore":
+        session = SessionManager(store=manager._store, agent_registry=d.agents).get(session.id)
+
+    options_seen = []
+
+    async def query(*, prompt, options):
+        options_seen.append(options)
+        if False:
+            yield
+
+    monkeypatch.setattr(claude_agent_sdk, "query", query)
+    await session._runner.run("test")
+    assert options_seen[0].fallback_model is None
+
+
+@pytest.mark.parametrize("transport", ["sdk", "tmux"])
+@pytest.mark.parametrize("case", [
+    "changed", "unchanged", "busy", "unsaved", "refreshed", "provider", "blank",
+])
+async def test_live_model_switch_keeps_launch_flag_in_sync(daemon, monkeypatch, transport, case):
+    d = daemon("off")
+    monkeypatch.setenv("HOME", str(d.root))
+    monkeypatch.setenv("PINKY_SESSION_CLASS_REBUILD", "1" if case == "refreshed" else "0")
+    monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: ROWS)
+    monkeypatch.setenv("PINKY_MODEL_RUNTIME_GUARD", "0")
+    target = "claude-sonnet-5-5"
+    setting = OLDER if case in {"unchanged", "provider"} else "auto"
+    d.agents.update("normal", runtime="claude_sdk", transport=transport,
+                    model=MAIN, fallback_model=setting)
+    config = StreamingSessionConfig(
+        agent_name="normal", working_dir=str(d.root / "normal"), resume_handle="transcript",
+        model=MAIN, fallback_model=setting,
+    )
+    if case == "provider":
+        # Switching to the explicit fallback must remove that flag, even with
+        # a provider default that would otherwise restore the previous main.
+        target = OLDER
+        config.provider_url = "https://proxy.example/v1"
+        d.agents.update("normal", provider_url=config.provider_url, provider_model=MAIN)
+    launches = []
+    live = AsyncMock(return_value="live")
+    if transport == "tmux":
+        session = TmuxSession(config, tmux_control=_make_mock_tmux())
+        monkeypatch.setattr(session, "_has_prior_transcript", lambda: True)
+        monkeypatch.setattr(session, "_type_repl_command", live)
+
+        async def connect():
+            launches.append((*_models(session), session._last_launch_used_continue))
+            session._state_machine._state = SessionState.CONNECTED
+
+        monkeypatch.setattr(session, "connect", connect)
+    else:
+        session = StreamingSession(config)
+        session._reported_context_max_tokens = 967_000
+        monkeypatch.setattr(session, "_reader_loop", AsyncMock())
+        monkeypatch.setattr(session, "_query_unrouted", AsyncMock())
+
+        def client(options):
+            launches.append((options.model, options.fallback_model, options.resume == "transcript"))
+            return SimpleNamespace(
+                connect=AsyncMock(), disconnect=AsyncMock(), set_model=live,
+                get_context_usage=AsyncMock(return_value={"maxTokens": 1_000_000}),
+            )
+
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", client)
+
+    await session.connect()
+    assert launches == [(MAIN, OLDER, True)]
+    d.app.state.broker.register_streaming("normal", session, label="main")
+    d.agents.set_streaming_session_id("normal", session.resume_handle, label="main")
+    if case != "unsaved":
+        d.agents.set_context("normal", task="saved", metadata={"source": "save_my_context"},
+                             updated_by=session.resume_handle)
+    if case == "refreshed":
+        # A config refresh cannot change the flag of an already running process.
+        d.agents.update("normal", fallback_model="off")
+        d.app.state._refresh_streaming_launch_config("normal", session)
+    switch = closure(d.app, "set_streaming_model")
+    if case in {"busy", "unsaved", "blank"}:
+        if case == "blank":
+            target = " "
+        if case == "busy":
+            if transport == "tmux":
+                _seed_inflight(session, meta={"platform": "telegram", "chat_id": "1"})
+            else:
+                session._pending_chats.append(("telegram", "1", ""))
+        with pytest.raises(HTTPException) as exc:
+            await switch("normal", SetModelRequest(model=target))
+        assert exc.value.status_code == (400 if case == "blank" else 409)
+        assert d.agents.get("normal").model == MAIN
+        assert len(launches) == 1
+        live.assert_not_awaited()
+        return
+
+    result = await switch("normal", SetModelRequest(model=target))
+    assert d.agents.get("normal").model == target
+    if transport == "sdk":
+        assert session._reported_context_max_tokens == 0
+    if case == "unchanged":
+        assert not result["restarted"] and result["applied"] == "live"
+        assert session._config.model == target
+        assert live.await_args.args[0] == (target if transport == "sdk" else f"/model {target}")
+        assert len(launches) == 1
+    else:
+        assert result["restarted"] and result["applied"] == "restarted"
+        assert result["restart_reason"] == "fallback_change"
+        live.assert_not_awaited()
+        assert launches[1:] == [(target, None, True)]
+        assert d.agents.get_streaming_session_id("normal", label="main") == session.resume_handle
+        if case == "changed":
+            await switch("normal", SetModelRequest(model=MAIN))
+            assert launches[2:] == [(MAIN, OLDER, True)]
 
 
 # ── A fallback turn never becomes the agent's model ────────────────────────

@@ -51,6 +51,14 @@ MODEL_CONTEXT_SIZES = {
 }
 
 
+def resolved_runtime(agent) -> str:
+    """Use the legacy provider marker only when the agent has no runtime."""
+    runtime = (getattr(agent, "runtime", "") or "").strip()
+    if runtime:
+        return runtime
+    return "codex_cli" if (agent.provider_url or "").strip() == "codex_cli" else "claude_sdk"
+
+
 class SessionState(str, Enum):
     idle = "idle"
     running = "running"
@@ -223,6 +231,7 @@ class Session:
         session_id: str = "",
         model: str = "",
         fallback_model: str = "",
+        runtime: str = "claude_sdk",
         soul: str = "",
         working_dir: str = ".",
         allowed_tools: list[str] | None = None,
@@ -241,6 +250,7 @@ class Session:
         self.id = session_id or f"pinky-{uuid.uuid4().hex[:12]}"
         self.model = model
         self._fallback_model = fallback_model
+        self._runtime = runtime
         self.soul = soul
         self.working_dir = working_dir
         self.state = SessionState.idle
@@ -300,6 +310,7 @@ class Session:
                     working_dir=working_dir,
                     model=model or None,
                     fallback_model=self._fallback_model,
+                    runtime=self._runtime,
                     max_turns=max_turns,
                     permission_mode=permission_mode or "bypassPermissions",
                     allowed_tools=self.allowed_tools,
@@ -773,6 +784,7 @@ class SessionManager:
                 session_id=rec.id,
                 model=rec.model,
                 fallback_model=owner.fallback_model if owner else "",
+                runtime=resolved_runtime(owner) if owner else "",
                 soul=rec.soul,
                 working_dir=rec.working_dir,
                 allowed_tools=rec.allowed_tools,
@@ -822,6 +834,7 @@ class SessionManager:
         session_id: str = "",
         model: str = "",
         fallback_model: str = "",
+        runtime: str = "claude_sdk",
         soul: str = "",
         working_dir: str = ".",
         allowed_tools: list[str] | None = None,
@@ -845,6 +858,7 @@ class SessionManager:
             session_id=session_id,
             model=model,
             fallback_model=fallback_model,
+            runtime=runtime,
             soul=soul,
             working_dir=working_dir,
             allowed_tools=allowed_tools,
