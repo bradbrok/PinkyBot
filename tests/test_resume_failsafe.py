@@ -308,7 +308,7 @@ async def test_sdk_verified_missing_target_one_owner_and_one_fresh_attempt(
 ):
     from claude_agent_sdk._errors import ProcessError
 
-    # SDK 0.2.163 Query._read_messages propagates the CLI error result through
+    # The pinned SDK Query._read_messages propagates the CLI error result through
     # a pending initialize (as ResultError, a ProcessError subclass with the same
     # rendering). Verified offline with its bundled CLI: this exact
     # requested-UUID message rejects connect before any user query is sent.

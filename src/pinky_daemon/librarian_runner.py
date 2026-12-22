@@ -235,7 +235,9 @@ class LibrarianRunner:
             mcp_servers=mcp_servers,
             strict_mcp_config=True,
             setting_sources=[],
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[_librarian_pretooluse_guard])]},
+            hooks={"PreToolUse": [
+                HookMatcher(matcher=None, hooks=[_librarian_pretooluse_guard], on_failure="block"),
+            ]},
         )
 
 

@@ -112,3 +112,63 @@ async def test_pretooluse_guard(bounded_runner, tmp_path, tool_name):
             "permissionDecision": "deny",
             "permissionDecisionReason": "Outside librarian tool set",
         }}
+
+
+def _guard_query(runner, tmp_path, capabilities):
+    from claude_agent_sdk._internal.query import Query
+    from claude_agent_sdk.types import _hooks_to_internal_format
+
+    cfg = runner._build_sdk_config(str(tmp_path), "sys")
+    query = Query(
+        transport=AsyncMock(),
+        is_streaming_mode=True,
+        hooks=_hooks_to_internal_format(cfg.hooks),
+    )
+    query._send_control_request = AsyncMock(return_value=capabilities)
+    return query
+
+
+@pytest.mark.parametrize("outcome", ["raise", "none", "allowed"])
+async def test_guard_failure_blocks_but_allowed_tool_continues(
+    bounded_runner, tmp_path, monkeypatch, outcome
+):
+    if outcome != "allowed":
+        guard = AsyncMock(return_value=None)
+        if outcome == "raise":
+            guard.side_effect = RuntimeError("guard failed")
+        monkeypatch.setattr(librarian_runner, "_librarian_pretooluse_guard", guard)
+
+    query = _guard_query(bounded_runner, tmp_path, {"hook_on_failure_supported": True})
+    await query.initialize()
+    init = query._send_control_request.await_args.args[0]
+    matcher, = init["hooks"]["PreToolUse"]
+    await query._handle_control_request({
+        "type": "control_request",
+        "request_id": "fixture",
+        "request": {
+            "subtype": "hook_callback",
+            "callback_id": matcher["hookCallbackIds"][0],
+            "input": {"tool_name": "mcp__pinky-self__kb_stats"},
+        },
+    })
+    response = json.loads(query.transport.write.await_args.args[0])["response"]
+    # The CLI applies the negotiated failure policy to error responses.
+    assert matcher.get("onFailure") == "block"
+    if outcome == "allowed":
+        assert response["subtype"] == "success"
+        assert response["response"] == {}
+    else:
+        assert response["subtype"] == "error"
+
+
+@pytest.mark.parametrize("capabilities", [
+    {}, {"hook_on_failure_supported": True, "hooks_applied": False},
+])
+async def test_guard_refuses_session_without_failure_blocking(
+    bounded_runner, tmp_path, capabilities
+):
+    from claude_agent_sdk import CLIConnectionError
+
+    query = _guard_query(bounded_runner, tmp_path, capabilities)
+    with pytest.raises(CLIConnectionError, match="on_failure"):
+        await query.initialize()

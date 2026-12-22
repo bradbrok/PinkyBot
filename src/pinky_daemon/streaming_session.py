@@ -501,6 +501,8 @@ class StreamingSession(TransportReplacementMixin):
             cwd=self._config.working_dir,
             allowed_tools=self._config.allowed_tools or DEFAULT_STREAMING_ALLOWED_TOOLS,
             permission_mode=self._config.permission_mode,
+            # External prompts can start with a slash or contain file mentions.
+            verbatim_prompts=True,
             mcp_servers=mcp_servers or None,
         )
 

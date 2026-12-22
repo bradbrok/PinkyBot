@@ -89,3 +89,63 @@ async def test_post_initialize_rejection_is_observed_on_read_after_query():
     finally:
         await client.disconnect()
     assert peer.closed
+
+
+class PromptPeer(ScriptedPeer):
+    """Record the actual SDK user frames without starting a CLI."""
+
+    def __init__(self):
+        super().__init__("query")
+
+    async def write(self, data):
+        frame = json.loads(data)
+        if frame["type"] == "control_request":
+            await super().write(data)
+            return
+        self.writes.append(frame)
+        if frame["type"] == "user":
+            await self.messages.put({
+                "type": "result", "subtype": "success", "is_error": False,
+                "duration_ms": 0, "duration_api_ms": 0, "num_turns": 1,
+                "session_id": "fixture", "result": "ok",
+            })
+
+    async def end_input(self):
+        await self.messages.put(None)
+
+
+@pytest.mark.parametrize("prompt", ["@/fixture/marker.txt", "/compact"])
+@pytest.mark.parametrize("path", ["streaming", "runner"])
+async def test_external_text_is_delivered_verbatim(tmp_path, monkeypatch, prompt, path):
+    import claude_agent_sdk
+
+    from pinky_daemon.sdk_runner import SDKRunner, SDKRunnerConfig
+    from pinky_daemon.streaming_session import StreamingSession, StreamingSessionConfig
+
+    peer = PromptPeer()
+    if path == "streaming":
+        def client(options):
+            return ClaudeSDKClient(options, transport=peer)
+
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", client)
+        session = StreamingSession(
+            StreamingSessionConfig(agent_name="fixture", working_dir=str(tmp_path))
+        )
+        try:
+            await session.connect()
+            assert await session.send(prompt)
+        finally:
+            await session.disconnect()
+    else:
+        query = claude_agent_sdk.query
+
+        def run(*, prompt, options):
+            return query(prompt=prompt, options=options, transport=peer)
+
+        monkeypatch.setattr(claude_agent_sdk, "query", run)
+        result = await SDKRunner(SDKRunnerConfig(working_dir=str(tmp_path))).run(prompt)
+        assert result.ok
+
+    frames = [f for f in peer.writes if f["type"] == "user" and f["message"]["content"] == prompt]
+    assert len(frames) == 1
+    assert frames[0].get("client_composed") is True

@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from claude_agent_sdk._errors import ProcessError, ResultError
 
-from pinky_daemon.resume_recovery import sdk_rejection
+from pinky_daemon.resume_recovery import EXPECTED_SDK_VERSION, sdk_rejection
 from pinky_daemon.streaming_session import StreamingSession, StreamingSessionConfig
 from tests.recovery_test_support import SDKPeer
 
@@ -24,7 +24,7 @@ def rejection(requested=REQUESTED, stderr=None):
 
 
 def test_installed_process_error_rendering_contract():
-    assert importlib.metadata.version("claude-agent-sdk") == "0.2.163", (
+    assert importlib.metadata.version("claude-agent-sdk") == EXPECTED_SDK_VERSION, (
         "SDK changed: re-characterize the initialize rejection before updating this canary"
     )
     plain = rejection()
@@ -54,8 +54,8 @@ def test_installed_process_error_rendering_contract():
     "case,version,reason",
     [
         ("version", "0.2.999", "unsupported_sdk_version"),
-        ("stderr", "0.2.163", "stderr_shape_changed"),
-        ("unknown", "0.2.163", "unclassified_initialize"),
+        ("stderr", EXPECTED_SDK_VERSION, "stderr_shape_changed"),
+        ("unknown", EXPECTED_SDK_VERSION, "unclassified_initialize"),
     ],
 )
 async def test_signature_drift_is_visible_once_without_fresh_retry(

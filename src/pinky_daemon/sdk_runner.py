@@ -148,6 +148,8 @@ class SDKRunner:
             cwd=self._config.working_dir,
             allowed_tools=self._config.allowed_tools,
             permission_mode=self._config.permission_mode,
+            # External prompts can start with a slash or contain file mentions.
+            verbatim_prompts=True,
         )
 
         if self._config.model:
