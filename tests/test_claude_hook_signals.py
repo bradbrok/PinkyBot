@@ -135,14 +135,21 @@ async def switch_live(session, model):
     assert await session.apply_model_live(model) == "live"
 
 
-@pytest.mark.parametrize("model,window", [(MODEL_1M, 200_000), (MODEL_200K, 1_000_000)])
-def test_reported_window_wins_in_both_directions_for_the_same_model(model, window):
-    session = make_session(model)
-    assert session._raw_max_tokens_for_model() != window
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,model,window", [
+    (MODEL_200K, MODEL_200K, 1_000_000),
+    (MODEL_200K, MODEL_1M, 1_000_000),
+    (MODEL_1M, MODEL_1M, 200_000),
+    (MODEL_1M, MODEL_200K, 200_000),
+])
+async def test_report_can_only_lower_the_guess(configured, model, window):
+    session = make_session(configured)
+    guess = 200_000 if configured == MODEL_200K else 1_000_000
+    assert session._raw_max_tokens_for_model() == guess
     report(session, model=model, window=window)
-    assert session._raw_max_tokens_for_model() == window
-    assert session.get_context_info()["raw_max_tokens"] == window
     assert reported(session) == (model, window)
+    assert session.get_context_info()["raw_max_tokens"] == 200_000
+    await assert_restart_nudge_at_150k(session)
 
 
 @pytest.mark.parametrize("model,window", [
@@ -175,7 +182,8 @@ def test_report_must_name_the_bound_conversation(bound, session_id):
 
 def test_subagent_report_is_ignored_by_the_session():
     session = make_session()
-    report(session, model=MODEL_200K, window=1_000_000, agent_id="child")
+    report(session, model=MODEL_200K, window=180_000, agent_id="child")
+    assert reported(session) == ("", 0)
     assert session._raw_max_tokens_for_model() == 200_000
 
 
@@ -251,8 +259,7 @@ async def test_delayed_old_model_stop_after_a_live_model_change_cannot_raise_the
     assert reported(session) == ("", 0)
     report(session, model=MODEL_1M, window=1_000_000)
     assert session._raw_max_tokens_for_model() == 200_000
-    report(session, model=MODEL_200K, window=1_000_000)
-    assert session._raw_max_tokens_for_model() == 1_000_000
+    assert reported(session) == (MODEL_1M, 1_000_000)
 
 
 @pytest.mark.asyncio
@@ -274,45 +281,36 @@ async def test_report_does_not_come_back_after_a_model_round_trip(live):
     assert session._raw_max_tokens_for_model() == 200_000
 
 
-# ── Session: a model that is not the configured one ───────────
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,guess", [(MODEL_200K, 200_000), (MODEL_1M, 1_000_000)])
+@pytest.mark.parametrize("transition", ["same-pane", "continue", "model-round-trip"])
+async def test_late_stop_never_exceeds_the_guess(pane, monkeypatch, model, guess, transition):
+    pane._config.model = model
+    await pane._spawn_tmux_repl()
+    bind(pane, "s1")
+    if transition == "continue":
+        monkeypatch.setattr(pane, "_has_prior_transcript", lambda: True)
+        await pane._spawn_tmux_repl()
+        assert pane._last_launch_used_continue
+        bind(pane, "s1")
+    elif transition == "model-round-trip":
+        await switch_live(pane, MODEL_1M if model == MODEL_200K else MODEL_200K)
+        await switch_live(pane, model)
 
+    assert pane._raw_max_tokens_for_model() == guess
+    report(pane, model=model, window=200_000)
+    assert reported(pane) == (model, 200_000)
+    assert pane._raw_max_tokens_for_model() == 200_000
 
-@pytest.mark.parametrize("configured,model,window,expected", [
-    (MODEL_200K, MODEL_1M, 1_000_000, 200_000),
-    (MODEL_1M, MODEL_200K, 200_000, 200_000),
-    (MODEL_1M, "claude-opus-4-5", 1_000_000, 1_000_000),
-    # The same model with a [1m] that is no longer, or was never, asked for.
-    ("claude-sonnet-4-5", "claude-sonnet-4-5[1m]", 1_000_000, 200_000),
-    ("sonnet", "claude-sonnet-4-5[1m]", 1_000_000, 200_000),
-    ("sonnet[1m]", "claude-sonnet-4-5[1m]", 1_000_000, 1_000_000),
-])
-def test_another_model_can_only_lower_the_window(configured, model, window, expected):
-    session = make_session(configured)
-    report(session, model=model, window=window)
-    assert session._raw_max_tokens_for_model() == expected
-    assert reported(session) == (model, window)
+    report(pane, model=model, window=1_000_000)  # delayed Stop with the same id
+    assert reported(pane) == (model, 1_000_000)
+    assert pane._raw_max_tokens_for_model() == guess
+    if guess == 200_000:
+        await assert_restart_nudge_at_150k(pane)
 
-
-@pytest.mark.parametrize("configured,model,logged", [
-    (MODEL_1M, "claude-opus-4-5", True),
-    ("claude-opus-4-5", "claude-opus-4", True),
-    ("claude-opus-4", "claude-opus-4-5", True),
-    (MODEL_1M, MODEL_1M + "[1m]", True),
-    (MODEL_1M + "[1m]", MODEL_1M, False),
-    (MODEL_200K, MODEL_200K + "-20251001", False),
-    ("claude-sonnet-4-5[1m]", "claude-sonnet-4-5-20250929[1m]", False),
-    ("opus", MODEL_1M, False),
-    ("sonnet", MODEL_1M, True),
-    ("", MODEL_1M, False),
-])
-def test_model_mismatch_is_logged_once(monkeypatch, configured, model, logged):
-    lines = []
-    monkeypatch.setattr(tmux_session, "_log", lines.append)
-    session = make_session(configured)
-    for _ in range(3):  # also when the running model goes back and forth
-        report(session, model=model, window=200_000)
-        report(session, model=configured, window=200_000)
-    assert len([line for line in lines if "differs from configured" in line]) == int(logged)
+    report(pane, model=model, window=200_000)
+    assert reported(pane) == (model, 200_000)
+    assert pane._raw_max_tokens_for_model() == 200_000
 
 
 # ── Session: the restart nudge ────────────────────────────────
@@ -339,9 +337,13 @@ async def stale_from_another_conversation(session):
     stale_after_model_change, stale_without_id, stale_from_another_conversation])
 async def test_stale_1m_report_does_not_hide_a_nearly_full_200k_window(stale):
     session = make_session(MODEL_200K)
+    await stale(session)
+    await assert_restart_nudge_at_150k(session)
+
+
+async def assert_restart_nudge_at_150k(session):
     session._enqueue_internal_prompt = AsyncMock()
     session.usage.last_usage = {"input_tokens": 150_000}
-    await stale(session)
     assert session.get_context_info()["percentage"] == pytest.approx(89.8, abs=0.05)
     await session._emit_context_usage_event()
     events = [call.args[0]["type"] for call in session._emit_stream_event.await_args_list]
@@ -411,7 +413,8 @@ def test_subagent_report_is_ignored_end_to_end(api):
     session = make_session()
     api.app.state.broker._streaming["sample"] = {"main": session}
     fields = {"session_id": "s1", "model": MODEL_200K, "context_window_size": 180_000}
-    wake(api, **{**fields, "context_window_size": 1_000_000}, agent_id="child")
+    wake(api, **fields, agent_id="child")
+    assert reported(session) == ("", 0)
     assert session._raw_max_tokens_for_model() == 200_000
     wake(api, **fields)
     assert session._raw_max_tokens_for_model() == 180_000

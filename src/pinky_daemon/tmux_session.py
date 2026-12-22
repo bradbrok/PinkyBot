@@ -109,7 +109,7 @@ from pinky_daemon.command_runner import (
     LocalCommandRunner,
     RunuserCommandRunner,
 )
-from pinky_daemon.context_window import _coerce_window, resolve_context_window
+from pinky_daemon.context_window import _coerce_window
 from pinky_daemon.effort import EFFORT_LEVELS, is_ultracode, resolve_cli_effort
 from pinky_daemon.isolated_files import open_owned_transcript
 from pinky_daemon.pricing import compute_cost_from_usage
@@ -410,23 +410,6 @@ def _container_start_timeout_sec() -> float:
     except (TypeError, ValueError):
         val = 600.0
     return max(val, 1.0)
-
-
-def _is_same_model(configured: str, reported: str) -> bool:
-    """Whether ``reported`` is what the configured model id or alias asks for.
-
-    A date suffix is not a difference. A ``[1m]`` that was not asked for is:
-    the same model without it can have a smaller window.
-    """
-    (want, want_tier), (got, got_tier) = (
-        re.fullmatch(r"(.*?)(?:-\d{8})?(\[.*)?", model.strip().lower(), re.DOTALL).groups("")
-        for model in (configured, reported)
-    )
-    if not want:
-        return True
-    if got_tier and got_tier != want_tier:
-        return False
-    return want == got or (not want.startswith("claude-") and want in got)
 
 
 def _is_dead_runtime_stderr(stderr: str) -> bool:
@@ -2696,7 +2679,6 @@ class TmuxSession(TransportReplacementMixin):
         # The conversation bound since the current pane was launched. Unlike
         # ``_bound_transcript_session_id`` it does not outlive the pane.
         self._pane_session_id: str = ""
-        self._model_mismatches_logged: set[tuple[str, str]] = set()
 
         # Resume-handle update callback (e.g. AgentRegistry persistence).
         # For tmux the resume_handle is stable from construction (= session
@@ -4591,7 +4573,6 @@ class TmuxSession(TransportReplacementMixin):
         # process starts, so a bind that beats ``_start_tailer`` is kept.
         self._harness_report = None
         self._pane_session_id = ""
-        self._model_mismatches_logged.clear()
         # A deferred live /effort armed against the PREVIOUS REPL is moot:
         # the fresh launch carries the stashed override via --effort, and
         # typing into the new pane's splash phase would get eaten anyway.
@@ -6111,13 +6092,6 @@ class TmuxSession(TransportReplacementMixin):
         ):
             return
         self._harness_report = (model, size, self._config.model_changes)
-        mismatch = (self._config.model or "", model)
-        if not _is_same_model(*mismatch) and mismatch not in self._model_mismatches_logged:
-            self._model_mismatches_logged.add(mismatch)
-            _log(
-                f"tmux[{self.agent_name}]: running model {model!r} differs from "
-                f"configured {mismatch[0]!r}"
-            )
 
     def _reported_model_and_window(self) -> tuple[str, int]:
         """The last report, or ``("", 0)`` once the configured model changed."""
@@ -6492,19 +6466,10 @@ class TmuxSession(TransportReplacementMixin):
     _RESTART_TOKENS_CAP_1M = 400_000
 
     def _raw_max_tokens_for_model(self) -> int:
-        """Return the **raw** context-window cap, reported or guessed.
-
-        The window Claude Code reported wins while it runs the configured
-        model. For any other model it can only lower the guess: a delayed
-        report must not hide that the context is nearly full.
-        """
-        model, window = self._reported_model_and_window()
-        if not window:
-            return self._guessed_raw_max_tokens()
-        configured = self._config.model or ""
-        if _is_same_model(configured, model):
-            return resolve_context_window(configured, reported_max=window)
-        return min(window, self._guessed_raw_max_tokens())
+        """A delayed Stop report must never raise the built-in window estimate."""
+        guess = self._guessed_raw_max_tokens()
+        _, window = self._reported_model_and_window()
+        return min(guess, window) if window else guess
 
     def _guessed_raw_max_tokens(self) -> int:
         """Return the model's **raw** context-window cap (no buffer) by name.
