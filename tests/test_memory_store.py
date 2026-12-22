@@ -1,8 +1,11 @@
 """Tests for pinky_memory.store.ReflectionStore."""
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -1161,6 +1164,54 @@ class TestIntegrity:
         store = _store(tmp_path)
         ok, msg = store.check_integrity()
         assert ok is True
+
+    @pytest.fixture(params=["healthy", "corrupt"])
+    def fts_index(self, tmp_path, request):
+        with closing(_store(tmp_path)) as store:
+            if not store._fts5_available:
+                pytest.skip("FTS5 not available")
+            store.insert(_fact("indexed content"))
+            if request.param == "corrupt":
+                # Remove the segment pages from this scratch index.
+                store._conn.execute("DELETE FROM reflections_fts_data WHERE id > 10")
+                store._conn.commit()
+            yield store, request.param == "healthy"
+
+    def test_fts_check_releases_writer(self, fts_index):
+        store, healthy = fts_index
+        assert not store._conn.in_transaction
+        ok, message = store.check_fts_integrity()
+        assert ok is healthy
+        assert message and (message == "ok") is healthy
+        assert not store._conn.in_transaction
+        with closing(sqlite3.connect(store._db_path, timeout=0)) as peer:
+            peer.execute("BEGIN IMMEDIATE")
+
+    def test_fts_check_preserves_callers_transaction(self, fts_index):
+        store, healthy = fts_index
+        store._conn.execute("INSERT INTO daemon_sync_counts VALUES ('pending', 1, 'now')")
+        assert store._conn.in_transaction
+        assert store.check_fts_integrity()[0] is healthy
+        assert store._conn.in_transaction
+        assert store.load_sync_counts() == {"pending": 1}
+        with closing(sqlite3.connect(store._db_path, timeout=0)) as peer:
+            assert peer.execute("SELECT count(*) FROM daemon_sync_counts").fetchone()[0] == 0
+
+    def test_fts_rollback_error_preserves_check_result(self, fts_index, monkeypatch):
+        store, healthy = fts_index
+        rollback = Mock(side_effect=sqlite3.OperationalError("rollback failed"))
+        monkeypatch.setattr(store._conn, "rollback", rollback)
+        ok, message = store.check_fts_integrity()
+        rollback.assert_called_once_with()
+        assert ok is healthy
+        assert message and (message == "ok") is healthy
+        assert "rollback failed" not in message
+
+    def test_fts_check_unavailable(self, tmp_path):
+        with closing(_store(tmp_path)) as store:
+            store._fts5_available = False
+            assert store.check_fts_integrity() == (True, "fts5_not_available")
+            assert not store._conn.in_transaction
 
     def test_rebuild_fts(self, tmp_path):
         store = _store(tmp_path)

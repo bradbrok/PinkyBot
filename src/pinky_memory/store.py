@@ -2495,13 +2495,22 @@ class ReflectionStore:
         if not self._fts5_available:
             return (True, "fts5_not_available")
         with self._lock:
+            was_idle = False
             try:
+                # The FTS5 check uses INSERT, which can start a write transaction.
+                was_idle = not self._conn.in_transaction
                 self._conn.execute(
                     "INSERT INTO reflections_fts(reflections_fts) VALUES('integrity-check')"
                 )
                 return (True, "ok")
             except Exception as exc:
                 return (False, str(exc))
+            finally:
+                if was_idle:
+                    try:
+                        self._conn.rollback()
+                    except sqlite3.Error:
+                        logger.warning("Could not roll back the FTS5 integrity check")
 
     def reopen(self) -> None:
         """Close and reopen the connection (triggers WAL recovery)."""
