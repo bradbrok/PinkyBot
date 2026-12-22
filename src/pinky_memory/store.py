@@ -2494,7 +2494,7 @@ class ReflectionStore:
         """Run FTS5 integrity-check. Returns (ok, message)."""
         if not self._fts5_available:
             return (True, "fts5_not_available")
-        with self._lock:
+        with self._lock, self._conn._sqlite_lock:
             was_idle = False
             try:
                 # The FTS5 check uses INSERT, which can start a write transaction.

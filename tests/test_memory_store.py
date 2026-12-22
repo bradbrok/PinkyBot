@@ -1197,6 +1197,47 @@ class TestIntegrity:
         with closing(sqlite3.connect(store._db_path, timeout=0)) as peer:
             assert peer.execute("SELECT count(*) FROM daemon_sync_counts").fetchone()[0] == 0
 
+    def test_fts_check_preserves_concurrent_writer(self, fts_index, monkeypatch):
+        import threading
+
+        store, healthy = fts_index
+        conn = store._conn
+        lock = conn._sqlite_lock
+        waiting = threading.Event()
+        results = []
+
+        class ObservedLock:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    waiting.set()
+                    assert lock.acquire(timeout=5)
+                return self
+
+            def __exit__(self, *args):
+                lock.release()
+
+        def check():
+            results.append(store.check_fts_integrity()[0])
+
+        monkeypatch.setattr(conn, "_sqlite_lock", ObservedLock())
+        worker = threading.Thread(target=check)
+        try:
+            with conn._sqlite_lock:
+                worker.start()
+                # Start the transaction only once the check has contended for this lock.
+                assert waiting.wait(timeout=5)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("INSERT INTO daemon_sync_counts VALUES ('marker', 1, 'now')")
+        finally:
+            worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert results == [healthy]
+        with closing(sqlite3.connect(store._db_path, timeout=0)) as peer:
+            query = "SELECT message_count FROM daemon_sync_counts WHERE session_id = 'marker'"
+            assert peer.execute(query).fetchone() is None
+            conn.commit()
+            assert peer.execute(query).fetchone() == (1,)
+
     def test_fts_rollback_error_preserves_check_result(self, fts_index, monkeypatch):
         store, healthy = fts_index
         rollback = Mock(side_effect=sqlite3.OperationalError("rollback failed"))
