@@ -12,6 +12,7 @@ from pinky_daemon import claude_session_env, tmux_session
 from pinky_daemon.codex_tmux_session import CodexTmuxSession
 from pinky_daemon.sdk_runner import SDKRunner, SDKRunnerConfig
 from pinky_daemon.streaming_session import StreamingSession, StreamingSessionConfig
+from pinky_daemon.tmux_dream_runner import TmuxDreamConfig, TmuxDreamRunner
 from pinky_daemon.tmux_session import TmuxSession
 
 FILE_MENTIONS = "CLAUDE_CODE_DISABLE_FILE_MENTIONS"
@@ -69,6 +70,29 @@ async def test_every_launch_path_carries_the_defaults(tmp_path, monkeypatch, pat
     assert {name: env.get(name) for name in SHARED} == SHARED
     # Only an unattended pane has a dialog to answer.
     assert env.get(ACCOUNT_DIALOG) == ("1" if path == "tmux" else None)
+
+
+async def test_dream_pane_carries_the_defaults(tmp_path, monkeypatch):
+    """The dream builder makes its own env, and its wrapper unsets names it does not carry."""
+    monkeypatch.setenv(CONCURRENT, "11")
+    launched = {}
+
+    async def new_session(*, cwd, command, env, codex_headers=False):
+        launched.update(command=command, env=env)
+        raise RuntimeError("stop before a process starts")
+
+    async def tmux(*args):
+        return 0, ""
+
+    runner = TmuxDreamRunner(TmuxDreamConfig(working_dir=str(tmp_path)), agent_name="sample")
+    monkeypatch.setattr(runner, "_tmux", tmux)
+    monkeypatch.setattr(runner, "_seed_trust", lambda project_dir: False)
+    monkeypatch.setattr(runner._control, "new_session", new_session)
+    await runner.run("synthetic")
+
+    expected = {**SHARED, CONCURRENT: "11", ACCOUNT_DIALOG: "1"}
+    assert {name: launched["env"].get(name) for name in expected} == expected
+    assert not set(expected) & set(shlex.split(launched["command"]))
 
 
 @pytest.mark.parametrize("path", PATHS)

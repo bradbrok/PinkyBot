@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from pinky_daemon import claude_session_env
 from pinky_daemon.claude_runner import RunResult
 from pinky_daemon.isolated_launch_env import LaunchEnvError
 
@@ -233,7 +234,9 @@ class TmuxDreamRunner:
         if self._config.disallowed_tools:
             cmd += ["--disallowedTools", ",".join(self._config.disallowed_tools)]
 
-        env = _claude_host_payload(_claude_host_auth_env())
+        env = _claude_host_payload({
+            **claude_session_env.build_env(pane=True), **_claude_host_auth_env(),
+        })
         try:
             spawned = await self._control.new_session(
                 cwd=str(work_dir), command=_claude_host_command(shlex.join(cmd), env), env=env,
