@@ -70,7 +70,7 @@ def test_managed_script_rewritten_and_settings_upgrade_is_idempotent(tmp_path):
     directory, entry, settings = _installed(tmp_path)
     script = directory / ".claude/hook_tool_policy.py"
     assert entry == {"type": "command", "command": _command(script),
-                     "timeout": agent_registry.TOOL_POLICY_HOOK_TIMEOUT_SEC}
+                     "timeout": agent_registry.TOOL_POLICY_HOOK_TIMEOUT_SEC, "onFailure": "block"}
     assert entry["timeout"] == 660
     source = script.read_text()
     compile(source, str(script), "exec")

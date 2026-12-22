@@ -9929,6 +9929,17 @@ npm run build</pre>
             # tailer start picks up where we left off.
             return {"ok": True, "agent": name, "session": None}
 
+        # Before the wake, so this turn's gauge already uses the report.
+        report = getattr(session, "record_harness_report", None)
+        if callable(report):
+            try:
+                report(
+                    session_id=req.session_id, agent_id=req.agent_id,
+                    model=req.model, window=req.context_window_size,
+                )
+            except Exception as e:
+                _log(f"api: transport_wake record_harness_report raised for {name}: {e}")
+
         # Duck-typed dispatch: only tmux currently exposes notify_tail.
         notify = getattr(session, "notify_tail", None)
         if callable(notify):
@@ -13719,6 +13730,8 @@ npm run build</pre>
                 "categories": ctx.get("categories", []),
                 "mcp_tools": ctx.get("mcp_tools", []),
                 "auto_compact_degraded": ctx.get("auto_compact_degraded", False),
+                "reported_model": ctx.get("reported_model", ""),
+                "reported_context_window": ctx.get("reported_context_window", 0),
             }
 
         return {
