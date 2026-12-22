@@ -1,7 +1,7 @@
 """Claude Code settings PinkyBot puts in the environment of tmux and SDK Claude sessions.
 
-These control client behaviour, not authentication, so sessions on a custom
-provider get them too. A CLI that does not know a name ignores it.
+Client settings apply to every provider. SDK provider credentials are isolated
+separately because the SDK launches its CLI with a copy of the parent environment.
 """
 
 from __future__ import annotations
@@ -31,6 +31,9 @@ _SWITCH_VALUES = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"}
 
 NAMES = frozenset({*_FIXED, *_PANE_ONLY, *_LIMITS, *_SWITCHES})
 
+# The SDK CLI requires a credential before it will contact a keyless local server.
+_KEYLESS_PROVIDER_TOKEN = "no-key-configured"
+
 _warned: set[str] = set()
 
 
@@ -58,4 +61,17 @@ def build_env(*, pane: bool = False) -> dict[str, str]:
                 _log(f"claude session env: ignoring invalid {name}; using {default}")
             value = ""
         env[name] = value or default
+    return env
+
+
+def sdk_env(*, provider_url: str, provider_key: str) -> dict[str, str]:
+    """Keep the parent login only for an unconfigured SDK provider."""
+    env = build_env()
+    if provider_url or provider_key:
+        if provider_url:
+            env["ANTHROPIC_BASE_URL"] = provider_url
+        # Omitting a name would inherit it from the launching process.
+        env["ANTHROPIC_API_KEY"] = provider_key or ""
+        env["ANTHROPIC_AUTH_TOKEN"] = provider_key or _KEYLESS_PROVIDER_TOKEN
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = ""
     return env

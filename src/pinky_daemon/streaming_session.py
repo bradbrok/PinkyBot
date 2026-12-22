@@ -150,7 +150,7 @@ class StreamingSessionConfig:
     timezone: str = "America/Los_Angeles"  # IANA timezone for wake timestamp
     subagents: dict = field(default_factory=dict)  # name -> AgentDefinition
     provider_url: str = ""   # ANTHROPIC_BASE_URL override (e.g. "http://localhost:11434" for Ollama)
-    provider_key: str = ""   # ANTHROPIC_API_KEY override (empty = use env var)
+    provider_key: str = ""   # Empty with a provider URL selects a keyless endpoint.
     codex_home: str = ""  # Explicit per-agent CODEX_HOME override (flag-gated)
     thinking_effort: str = "medium"  # low, medium, high, xhigh, max, ultracode — default thinking depth
     # When True, the verify_effort CLI hook blocks tool calls if the runtime
@@ -538,13 +538,9 @@ class StreamingSession(TransportReplacementMixin):
         if effort and effort != "auto":
             options.effort = effort
 
-        # Build provider env overrides (Ollama / custom compatible endpoints)
-        provider_env: dict[str, str] = claude_session_env.build_env()
-        if self._config.provider_url:
-            provider_env["ANTHROPIC_BASE_URL"] = self._config.provider_url
-        if self._config.provider_key:
-            provider_env["ANTHROPIC_API_KEY"] = self._config.provider_key
-            provider_env["ANTHROPIC_AUTH_TOKEN"] = self._config.provider_key
+        provider_env = claude_session_env.sdk_env(
+            provider_url=self._config.provider_url, provider_key=self._config.provider_key
+        )
 
         # #429: surface configured effort + agent identity to CLI hooks so
         # hook_verify_effort.py can detect drift from PINKY_EXPECTED_EFFORT
