@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import pwd
 import shlex
 import subprocess
 import threading
@@ -78,6 +79,8 @@ class LoginExpiryMonitor:
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
         env["CLAUDE_CONFIG_DIR"] = directory
         try:
+            # The macOS Keychain lookup needs USER even when the daemon lacks it.
+            env["USER"] = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
             proc = subprocess.Popen(
                 ["claude", "auth", "status", "--json"],
                 env=env, stdin=subprocess.DEVNULL,
@@ -94,14 +97,17 @@ class LoginExpiryMonitor:
                     self._draining = threading.Thread(target=proc.communicate, daemon=True)
                     self._draining.start()
                 return None
-            if proc.returncode:
-                return None
             obj = json.loads(data)
             if not isinstance(obj, dict) or not isinstance(obj.get("loggedIn"), bool):
                 return None
+            # A logged-out CLI can still return a definitive status with exit code 1.
+            if not obj["loggedIn"]:
+                return _LoginStatus(None)
+            if proc.returncode:
+                return None
             method = obj.get("authMethod")
             expiry = obj.get("loginExpiresAt")
-            if not obj["loggedIn"] or (method is None and expiry is None):
+            if method is None and expiry is None:
                 return _LoginStatus(None)
             if not isinstance(method, str) or not method.strip():
                 return None
@@ -109,7 +115,7 @@ class LoginExpiryMonitor:
                 return _LoginStatus(None)
             end = _instant(expiry)
             return _LoginStatus(end) if end else None
-        except (OSError, ValueError, RecursionError):
+        except (KeyError, OSError, ValueError, RecursionError):
             # Decoder and process errors may include private output.
             pass
         return None

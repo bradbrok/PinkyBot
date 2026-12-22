@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import pwd
 import subprocess
 import sys
 import threading
@@ -43,6 +44,10 @@ lock = root / "active"
 lock.mkdir()
 try:
     print("private-field-marker", file=sys.stderr)
+    if not os.environ.get("USER"):
+        print('{"loggedIn":false,"authMethod":"none"}')
+        sys.exit(1)
+    assert os.environ["USER"] == "test-user"
     if (root / "slow").exists():
         def stop(*args):
             (root / "terminated").touch()
@@ -58,6 +63,8 @@ finally:
 """)
     binary.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("USER", "test-user")
+    monkeypatch.setenv("LOGNAME", "different-user")
     monkeypatch.setenv("ANTHROPIC_UNRELATED", "test")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test")
     return tmp_path
@@ -128,6 +135,40 @@ def scenario(fake_cli):
     s.monitor = monitor
     yield s
     s.registry.close()
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+async def test_probe_supplies_keychain_user(scenario, monkeypatch, inherited):
+    s = scenario
+    if not inherited:
+        monkeypatch.delenv("USER")
+    lookup = Mock(return_value=SimpleNamespace(pw_name="test-user"))
+    monkeypatch.setattr(pwd, "getpwuid", lookup)
+    end = (s.now + timedelta(days=20)).isoformat()
+    reply(s.root, end)
+    await s.monitor().check()
+    assert s.monitor().expires_at(s.agent) == end
+    if inherited:
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with(os.getuid())
+
+
+async def test_logged_out_exit_one_clears_cached_expiry(scenario, caplog):
+    from pinky_daemon.login_expiry import _SETTING, _login_scope
+
+    s = scenario
+    end = (s.now + timedelta(days=1)).isoformat()
+    state = {"scope": _login_scope(s.agent), "expires_at": end}
+    s.registry.set_agent_setting(s.agent.name, _SETTING, json.dumps(state))
+    assert s.monitor().expires_at(s.agent) == end
+    (s.root / "reply").write_text('{"loggedIn":false,"authMethod":"none"}')
+    (s.root / "fail").touch()
+    await s.monitor().check()
+    assert s.monitor().expires_at(s.agent) is None
+    s.send.assert_not_awaited()
+    assert PRIVATE not in caplog.text
+    assert_settings_private(s.registry)
 
 
 async def test_owner_day_restart_and_single_final_notice(scenario, caplog):
