@@ -7,7 +7,7 @@
     import ChatInput from '../components/ChatInput.svelte';
     import TmuxPaneModal from '../components/TmuxPaneModal.svelte';
     import { api, sse } from '../lib/api.js';
-    import { saveChatModel } from '../lib/chatModel.js';
+    import { createModelPicker } from '../lib/chatModel.js';
     import { toast } from '../lib/stores.js';
     import {
         parseBrokerMessage, groupByAgent, sortMessages,
@@ -140,11 +140,17 @@
     let newSessionNameEl;
     let newSessionError = '';
     let selectedModel = '';
-    let lastSavedModel = '';
     let selectedEffort = 'medium';
     let contextNudgePct = 80;
     let softNudgePct = 35;
     let savingModel = false;
+    const modelPicker = createModelPicker({
+        api,
+        onChange(model, pending) {
+            selectedModel = model;
+            savingModel = pending;
+        },
+    });
     let savingEffort = false;
     let savingNudge = false;
     let savingSoftNudge = false;
@@ -436,6 +442,7 @@
         if (!activeSession) return;
 
         const requestSeq = ++chatRefreshSeq;
+        const applyModelPoll = modelPicker.startPoll();
         const sessionId = activeSession;
         const agentName = activeAgent || agentFromSessionId(sessionId);
         const sessionRecord = sessionsList.find((s) => s.id === sessionId) || null;
@@ -600,8 +607,7 @@
         try {
             const agentData = await api('GET', `/agents/${agentName}`);
             if (requestSeq !== chatRefreshSeq || sessionId !== activeSession) return;
-            lastSavedModel = agentData.model ?? '';
-            if (!selectedModel && !savingModel) selectedModel = lastSavedModel;
+            applyModelPoll(agentData.model);
             // Don't clobber the dropdown while a save is in flight — the
             // session-level GET below refines this with the effective value.
             if (agentData.thinking_effort && !savingEffort) selectedEffort = agentData.thinking_effort;
@@ -856,9 +862,7 @@
         const switchSeq = ++sessionSwitchSeq;
         activeSession = id;
         activeAgent = agentName || null;
-        savingModel = false;
-        lastSavedModel = agentsList.find(a => a.name === activeAgent)?.model ?? '';
-        selectedModel = '';
+        modelPicker.reset(agentsList.find(a => a.name === activeAgent)?.model);
         if (!applyCachedSessionState(id)) {
             persistedMessages = [];
             localMessages = [];
@@ -1098,25 +1102,16 @@
         if (!activeAgent || !model || savingModel) return;
         const switchSeq = sessionSwitchSeq;
         const isCurrent = () => switchSeq === sessionSwitchSeq;
-        savingModel = true;
-        try {
-            const result = await saveChatModel({
-                api, agent: activeAgent, model, isCurrent,
-                getLastSavedModel: () => lastSavedModel,
-            });
-            if (!isCurrent() || !result) return;
-            if (result.error) {
-                lastSavedModel = selectedModel = result.model;
-                toast(result.error, 'error');
-                return;
-            }
-            addLocalMessage({ role: 'system', content: result.message });
-            if (result.restarted) {
-                await refreshChat();
-                if (isCurrent()) await refreshSessions();
-            }
-        } finally {
-            if (isCurrent()) savingModel = false;
+        const result = await modelPicker.save({ agent: activeAgent, model, isCurrent });
+        if (!isCurrent() || !result) return;
+        if (result.error) {
+            toast(result.error, 'error');
+            return;
+        }
+        addLocalMessage({ role: 'system', content: result.message });
+        if (result.restarted) {
+            await refreshChat();
+            if (isCurrent()) await refreshSessions();
         }
     }
 

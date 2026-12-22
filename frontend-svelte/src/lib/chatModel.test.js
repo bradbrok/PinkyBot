@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { saveChatModel } from './chatModel.js';
+import { createModelPicker, saveChatModel } from './chatModel.js';
 
 function request({ post, get, put } = {}) {
     const calls = [];
@@ -52,7 +52,7 @@ for (const [status, reason] of [
 test('only a missing session saves the choice with one PUT', async () => {
     const { save, calls } = request({ post: fail(404, 'no session') });
     assert.deepEqual(await save(), {
-        message: 'Model set to chosen (takes effect on next session)',
+        model: 'chosen', message: 'Model set to chosen (takes effect on next session)',
     });
     assert.deepEqual(calls, [post, put]);
 });
@@ -95,7 +95,7 @@ test('a failed reload keeps the first error and the last model read from the age
 
 for (const [name, reply, message] of [
     ['saved', { applied: 'saved' }, 'Model chosen saved (takes effect on next session)'],
-    ['pending', { applied: 'pending_restart' }, 'Model set to chosen — session busy, applies on next restart'],
+    ['pending', { applied: 'pending_restart' }, 'Model set to chosen, applies on next restart'],
     ['restarted', { restarted: true, old_turns: 3 }, 'Model changed to chosen — session restarted for new context window (3 turns saved)'],
     ['rebuilt', { restarted: true, applied: 'restarted' }, 'Model changed to chosen — session restarted'],
     ['live', {}, 'Model switched to chosen (mid-session, no restart needed)'],
@@ -135,5 +135,105 @@ for (const [status, method] of [[400, 'get'], [404, 'put']]) {
         });
         assert.equal(await save(), undefined);
         assert.deepEqual(calls, [post, status === 404 ? put : get]);
+    });
+}
+
+function pickerFixture(api) {
+    let session = 0;
+    let selected, saving;
+    const picker = createModelPicker({
+        api,
+        onChange(model, pending) { selected = model; saving = pending; },
+    });
+    picker.reset('A');
+    return {
+        get selected() { return selected; },
+        get saving() { return saving; },
+        startPoll: picker.startPoll,
+        switchTo(model) {
+            session++;
+            picker.reset(model);
+        },
+        save(model) {
+            const current = session;
+            return picker.save({ agent: 'sample', model, isCurrent: () => session === current });
+        },
+    };
+}
+
+for (const applied of ['live', 'pending_restart', 'saved', '404 then PUT']) {
+    test(`after ${applied}, a refusal and failed reload restore the confirmed model`, async () => {
+        const calls = [];
+        const picker = pickerFixture(async (method, path, body) => {
+            calls.push(method);
+            if (method === 'GET') throw new Error('reload failed');
+            if (body.model === 'A') throw Object.assign(new Error('refused'), { status: 400 });
+            if (applied === '404 then PUT' && method === 'POST') {
+                throw Object.assign(new Error('no session'), { status: 404 });
+            }
+            return method === 'PUT' ? {} : { applied };
+        });
+        await picker.save('B');
+        const result = await picker.save('A');
+        assert.match(result.error, /refused/);
+        assert.equal(picker.selected, 'B');
+        assert.deepEqual(calls, applied === '404 then PUT'
+            ? ['POST', 'PUT', 'POST', 'GET'] : ['POST', 'POST', 'GET']);
+    });
+}
+
+for (const timing of ['before', 'during']) {
+    test(`a late poll started ${timing} a save cannot replace the confirmed model`, async () => {
+        const picker = pickerFixture(async (method, path, body) => {
+            if (body?.model === 'B') return { applied: 'live' };
+            throw new Error('unavailable');
+        });
+        const before = picker.startPoll();
+        const pending = picker.save('B');
+        const poll = timing === 'before' ? before : picker.startPoll();
+        await pending;
+        poll('stale');
+        assert.equal(picker.selected, 'B');
+        await picker.save('C');
+        assert.equal(picker.selected, 'B');
+    });
+}
+
+test('a poll during a pending save leaves the selection alone', async () => {
+    const picker = pickerFixture(async () => ({}));
+    const pending = picker.save('B');
+    picker.startPoll()('A');
+    assert.equal(picker.selected, 'B');
+    assert.equal(picker.saving, true);
+    await pending;
+    assert.equal(picker.saving, false);
+});
+
+test('returning during a slow save reconciles the picker on the next idle poll', async () => {
+    let finish;
+    const picker = pickerFixture(() => new Promise(resolve => { finish = resolve; }));
+    const pending = picker.save('B');
+    picker.switchTo('other');
+    picker.switchTo('A');
+    finish({ applied: 'live', model: 'B' });
+    assert.equal(await pending, undefined);
+    assert.equal(picker.selected, 'A');
+    assert.equal(picker.saving, false);
+    picker.startPoll()('B');
+    assert.equal(picker.selected, 'B');
+});
+
+for (const applied of ['live', 'pending_restart', 'saved', 'restarted']) {
+    test(`${applied} reports and selects the model returned by the server`, async () => {
+        const picker = pickerFixture(async (method, path, body) => {
+            if (body?.model === 'asked-for') return { applied, model: 'provider-model' };
+            throw new Error('unavailable');
+        });
+        const result = await picker.save('asked-for');
+        assert.match(result.message, /provider-model/);
+        assert.doesNotMatch(result.message, /asked-for/);
+        assert.equal(picker.selected, 'provider-model');
+        await picker.save('another');
+        assert.equal(picker.selected, 'provider-model');
     });
 }

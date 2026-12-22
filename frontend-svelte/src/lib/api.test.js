@@ -17,6 +17,17 @@ for (const [status, type, body, message] of [
     });
 }
 
+for (const [detail, reason] of [
+    [{ code: 'storage_hold', message: 'Storage on hold' }, 'Storage on hold'],
+    [{ code: 'storage_hold' }, '{"code":"storage_hold"}'],
+    [{ message: { retry: true } }, '{"message":{"retry":true}}'],
+]) {
+    test(`HTTP 409 displays the structured detail as ${reason}`, async (t) => {
+        t.mock.method(globalThis, 'fetch', async () => Response.json({ detail }, { status: 409 }));
+        await assert.rejects(api('POST', '/fixture'), { message: `409: ${reason}`, status: 409 });
+    });
+}
+
 test('network failures have no HTTP status', async (t) => {
     const failure = new TypeError('404: connection unavailable');
     t.mock.method(globalThis, 'fetch', async () => { throw failure; });
