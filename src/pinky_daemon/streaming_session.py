@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pinky_daemon import resume_recovery
+from pinky_daemon import claude_session_env, resume_recovery
 from pinky_daemon.agent_registry import validate_restart_tokens_cap
 from pinky_daemon.api_readiness import (
     api_allows_submission,
@@ -537,7 +537,7 @@ class StreamingSession(TransportReplacementMixin):
             options.effort = effort
 
         # Build provider env overrides (Ollama / custom compatible endpoints)
-        provider_env: dict[str, str] = {}
+        provider_env: dict[str, str] = claude_session_env.build_env()
         if self._config.provider_url:
             provider_env["ANTHROPIC_BASE_URL"] = self._config.provider_url
         if self._config.provider_key:
