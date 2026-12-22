@@ -10,7 +10,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Literal
 
-EXPECTED_SDK_VERSION = "0.2.201"
+EXPECTED_SDK_VERSION = "0.2.202"
 
 
 def enabled() -> bool:
@@ -60,7 +60,7 @@ class RecoveryOperation:
 def sdk_rejection(error: BaseException, requested_id: str, generation: int) -> ResumeEvidence | None:
     from claude_agent_sdk._errors import ResultError
 
-    # Bundled CLI 2.1.354 rejects an unknown ID during initialize, before any query.
+    # Bundled CLI 2.1.355 rejects an unknown ID during initialize, before any query.
     # Clearing a saved handle requires both the exact rendering and the result frame.
     if not is_uuid(requested_id) or not isinstance(error, ResultError):
         return None

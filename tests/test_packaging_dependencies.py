@@ -30,5 +30,9 @@ def test_buzz_dependencies_are_in_base_install() -> None:
     assert "buzz" in project["optional-dependencies"]["all"][0]
 
 
-def test_claude_agent_sdk_excludes_allowed_tools_injection_versions() -> None:
-    assert f"claude-agent-sdk>={EXPECTED_SDK_VERSION},<0.3" in _project()["dependencies"]
+def test_every_install_gets_the_claude_agent_sdk_version_that_was_checked() -> None:
+    assert f"claude-agent-sdk=={EXPECTED_SDK_VERSION}" in _project()["dependencies"]
+
+    lock = tomllib.loads((Path(__file__).parents[1] / "uv.lock").read_text())
+    locked = [p["version"] for p in lock["package"] if p["name"] == "claude-agent-sdk"]
+    assert locked == [EXPECTED_SDK_VERSION]
