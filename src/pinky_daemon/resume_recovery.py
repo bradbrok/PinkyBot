@@ -58,14 +58,31 @@ class RecoveryOperation:
 
 
 def sdk_rejection(error: BaseException, requested_id: str, generation: int) -> ResumeEvidence | None:
-    from claude_agent_sdk._errors import ProcessError
+    from claude_agent_sdk._errors import ResultError
 
     # Bundled CLI 2.1.354 rejects an unknown ID during initialize, before any query.
-    # The SDK raises ResultError with this exact ProcessError rendering and no stderr.
-    expected = ("Claude Code returned an error result: No conversation found with session ID: "
-                f"{requested_id} (exit code: 1)")
-    if (is_uuid(requested_id) and isinstance(error, ProcessError)
-            and error.exit_code == 1 and str(error) == expected):
+    # Clearing a saved handle requires both the exact rendering and the result frame.
+    if not is_uuid(requested_id) or not isinstance(error, ResultError):
+        return None
+    message = f"No conversation found with session ID: {requested_id}"
+    data = error.data
+    turns = data.get("num_turns")
+    if (
+        error.exit_code == 1
+        and error.stderr is None
+        and str(error) == f"Claude Code returned an error result: {message} (exit code: 1)"
+        and data.get("type") == "result"
+        and data.get("subtype") == "error_during_execution"
+        and data.get("is_error") is True
+        and data.get("startup_failure_reason") == "resume_target_not_found"
+        and data.get("session_id") == requested_id
+        and data.get("errors") == [message]
+        and type(turns) is int and turns == 0
+        and data.get("api_error_status") is None
+        and data.get("terminal_reason") is None
+        and data.get("stop_reason") is None
+        and data.get("result") is None
+    ):
         return ResumeEvidence("claude_sdk", "initialize", "missing_conversation", generation)
     return None
 

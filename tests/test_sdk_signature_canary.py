@@ -9,7 +9,7 @@ from claude_agent_sdk._errors import ProcessError, ResultError
 
 from pinky_daemon.resume_recovery import EXPECTED_SDK_VERSION, sdk_rejection
 from pinky_daemon.streaming_session import StreamingSession, StreamingSessionConfig
-from tests.recovery_test_support import SDKPeer
+from tests.recovery_test_support import SDKPeer, sdk_missing_session_error
 
 REQUESTED = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
@@ -28,26 +28,75 @@ def test_installed_process_error_rendering_contract():
         "SDK changed: re-characterize the initialize rejection before updating this canary"
     )
     plain = rejection()
-    assert sdk_rejection(plain, REQUESTED, 0) is not None
+    assert sdk_rejection(plain, REQUESTED, 0) is None
     decorated = rejection(stderr="synthetic-diagnostic")
     assert str(decorated) == str(plain) + "\nError output: synthetic-diagnostic"
     assert sdk_rejection(decorated, REQUESTED, 0) is None
     assert sdk_rejection(rejection(OTHER), REQUESTED, 0) is None
     # Shape the installed SDK raises for a missing session, observed with its
     # bundled CLI: the result text rides on ResultError with stderr dropped.
-    observed = ResultError(
-        f"Claude Code returned an error result: No conversation found with session ID: {REQUESTED}",
-        data={
-            "type": "result",
-            "subtype": "error_during_execution",
-            "is_error": True,
-            "errors": [f"No conversation found with session ID: {REQUESTED}"],
-            "session_id": REQUESTED,
-        },
-        exit_code=1,
-    )
+    observed = sdk_missing_session_error(REQUESTED)
     assert str(observed) == str(plain)
     assert sdk_rejection(observed, REQUESTED, 0) is not None
+    mismatch = ResultError(
+        f"Claude Code returned an error result: No conversation found with session ID: {OTHER}",
+        data=observed.data,
+        exit_code=1,
+    )
+    assert sdk_rejection(mismatch, REQUESTED, 0) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("startup_failure_reason", "invalid_settings"),
+        ("session_id", OTHER),
+        ("num_turns", 1),
+        ("num_turns", False),
+        ("api_error_status", 503),
+        ("terminal_reason", "api_error"),
+        ("stop_reason", "end_turn"),
+        ("subtype", "error_max_turns"),
+        ("is_error", False),
+        ("type", "system"),
+        ("errors", ["unrelated error"]),
+        ("result", "unrelated error"),
+        ("startup_failure_reason", None),
+        ("session_id", None),
+        ("num_turns", None),
+        ("subtype", None),
+        ("errors", None),
+    ],
+)
+async def test_incomplete_or_conflicting_result_keeps_handle(
+    tmp_path, monkeypatch, field, value,
+):
+    monkeypatch.setenv("PINKY_RESUME_FAILSAFE", "1")
+    data = sdk_missing_session_error(REQUESTED).data
+    if value is None:
+        del data[field]
+    else:
+        data[field] = value
+    message = (
+        f"Claude Code returned an error result: No conversation found with session ID: {REQUESTED}"
+    )
+    error = ResultError(message, data=data, exit_code=1)
+    assert str(error) == str(rejection())
+    peer = SDKPeer()
+    peer.connect.side_effect = error
+    factory = MagicMock(return_value=peer)
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", factory)
+    ss = StreamingSession(StreamingSessionConfig(
+        agent_name="sample", working_dir=str(tmp_path), resume_handle=REQUESTED,
+    ))
+    ss._on_resume_handle_sync = MagicMock()
+    with pytest.raises(ResultError) as caught:
+        await ss.connect()
+    assert caught.value is error
+    assert ss.resume_handle == ss._config.resume_handle == REQUESTED
+    ss._on_resume_handle_sync.assert_not_called()
+    factory.assert_called_once()
+    peer.query.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
