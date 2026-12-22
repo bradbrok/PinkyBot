@@ -14,6 +14,7 @@ import json
 import sys
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from pinky_outreach.discord import DiscordAdapter, DiscordError
 from pinky_outreach.imessage import iMessageAdapter, iMessageError
@@ -104,7 +105,7 @@ def create_server(
     platform_list = ", ".join(active_platforms)
     default_platform = active_platforms[0]
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def list_platforms() -> str:
         """List configured messaging platforms."""
         return json.dumps({"platforms": active_platforms})
@@ -489,14 +490,17 @@ def create_server(
         else:
             return _err(f"Platform '{platform}' not supported.")
 
-    @mcp.tool(description=f"""Get information about a chat/channel.
+    @mcp.tool(
+        annotations=ToolAnnotations(readOnlyHint=True),
+        description=f"""Get information about a chat/channel.
 
         Available platforms: {platform_list}
 
         Args:
             chat_id: Chat/channel ID to look up.
             platform: Platform ({platform_list}).
-        """)
+        """,
+    )
     def get_chat_info(
         chat_id: str,
         platform: str = default_platform,
