@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from pinky_daemon import claude_session_env
 from pinky_daemon.claude_runner import RunResult
 from pinky_daemon.effort import resolve_cli_effort
 from pinky_daemon.hooks import HookContext, HookEvent, HookManager
@@ -187,6 +188,7 @@ class SDKRunner:
         # plus any provider overrides (Ollama / custom compatible endpoints)
         env_overrides: dict[str, str] = {
             "MCP_CONNECTION_NONBLOCKING": "true",
+            **claude_session_env.build_env(),
         }
         if self._config.provider_url:
             env_overrides["ANTHROPIC_BASE_URL"] = self._config.provider_url

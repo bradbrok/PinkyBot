@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pinky_daemon import provisioning
+from pinky_daemon import claude_session_env, provisioning
 from pinky_daemon.command_runner import ContainerCommandRunner
 from pinky_daemon.streaming_session import StreamingSessionConfig
 from pinky_daemon.tmux_session import TmuxSession, _TmuxControl
@@ -47,7 +47,7 @@ def _launch(tmp_path, monkeypatch, *, session_dir, registry_dir, mode="enforce",
     grants.write_text("{}")
     grants.chmod(0o600)
     for name in ("PINKY_SESSION_SECRET", "PINKYBOT_FERRY_PEER_SECRETS", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                 "ANTHROPIC_BASE_URL"):
+                 "ANTHROPIC_BASE_URL", *claude_session_env.NAMES):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PINKY_ISOLATED_ENV", mode)
