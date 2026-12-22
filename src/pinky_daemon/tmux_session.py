@@ -2398,8 +2398,7 @@ _MODEL_ERROR_NEEDLES = ("unknown model", "invalid model", "not a valid model")
 _CLAUDE_AUTH_ENV_NAMES = frozenset("""
 ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS
 CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN
-CLAUDE_CODE_OAUTH_SCOPES CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX
-CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_ANTHROPIC_AWS
+CLAUDE_CODE_OAUTH_SCOPES
 CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_SKIP_VERTEX_AUTH CLAUDE_CODE_SKIP_FOUNDRY_AUTH
 CLAUDE_CODE_SKIP_MANTLE_AUTH CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH
 CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST ANTHROPIC_BEDROCK_BASE_URL
@@ -2411,7 +2410,7 @@ ANTHROPIC_WORKSPACE_ID ANTHROPIC_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 AWS_SESSION_TOKEN AWS_BEARER_TOKEN_BEDROCK AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION
 AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE GOOGLE_APPLICATION_CREDENTIALS
 GCLOUD_PROJECT GOOGLE_CLOUD_PROJECT CLOUD_ML_REGION
-""".split())
+""".split()).union(claude_session_env.PROVIDER_SWITCHES)
 # Every key whose presence or value is decided by the explicit Claude builder,
 # including auth helpers and the retired autocompact override.
 _CLAUDE_BUILDER_ENV_NAMES = _CLAUDE_AUTH_ENV_NAMES | claude_session_env.NAMES | frozenset({
@@ -2463,14 +2462,7 @@ def _claude_host_auth_env(
     )
     if forward_oauth is None:
         forward_oauth = _claude_forward_oauth_enabled()
-    custom_provider = bool(provider_url or provider_key or env.get("ANTHROPIC_BASE_URL", "").strip())
-    custom_provider = custom_provider or any(
-        env.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
-        for name in (
-            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-            "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-        )
-    )
+    custom_provider = claude_session_env.uses_custom_provider(env, provider_url, provider_key)
     if forward_oauth and not custom_provider:
         # Static subscription intent must not silently select API billing.
         env.pop("ANTHROPIC_API_KEY", None)

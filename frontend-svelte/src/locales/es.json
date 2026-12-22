@@ -1123,7 +1123,7 @@
     "fallback_model_auto": "Automático (modelo anterior de la misma familia)",
     "fallback_model_off": "Desactivado",
     "fallback_model_other": "Otro ID de modelo…",
-    "fallback_model_hint": "Responde un turno cuando el modelo principal está sobrecargado o no disponible; el siguiente turno vuelve a probar el modelo principal. Los límites de uso no lo activan. Automático nunca elige un modelo más caro, por lo que algunos modelos no tienen respaldo. Con un proveedor personalizado, Automático no se aplica: indica un ID de modelo.",
+    "fallback_model_hint": "Responde un turno cuando el modelo principal está sobrecargado o no disponible; el siguiente turno vuelve a probar el modelo principal. Los límites de uso no lo activan. El modo Automático requiere el ID completo del modelo principal. Nunca elige un modelo más caro, por lo que algunos modelos no tienen respaldo. Con un proveedor personalizado, Automático no se aplica: indica un ID de modelo.",
     "effort_label": "Esfuerzo de pensamiento",
     "advanced_settings": "Configuración avanzada",
     "advanced_max_turns": "Turnos máx.",

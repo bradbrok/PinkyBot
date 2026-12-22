@@ -11,7 +11,7 @@ import claude_agent_sdk
 import pytest
 from fastapi.testclient import TestClient
 
-from pinky_daemon import runtime_model_catalog
+from pinky_daemon import claude_session_env, runtime_model_catalog
 from pinky_daemon.agent_registry import AgentRegistry
 from pinky_daemon.api_models import CloneWorkerRequest, SetModelRequest, SpawnSessionRequest
 from pinky_daemon.fallback_model import resolve_fallback_model, validate_fallback_model
@@ -30,6 +30,13 @@ from tests.test_tmux_session import _make_mock_tmux, _seed_inflight
 AGENT = "sample"
 MAIN = "claude-opus-5-6"
 OLDER = "claude-opus-5-5"
+ENDPOINT_SELECTORS = ("ANTHROPIC_BASE_URL", *claude_session_env.PROVIDER_SWITCHES)
+
+
+@pytest.fixture(autouse=True)
+def clear_inherited_provider(monkeypatch):
+    for name in (*ENDPOINT_SELECTORS, "ANTHROPIC_DEFAULT_OPUS_MODEL"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _row(model_id, price=(4, 20, 0.2, 5, 8), *, window=1_000_000, active=1):
@@ -80,15 +87,12 @@ def catalog():
     (MAIN, OLDER),
     (f" {MAIN}[1m] ", f"{OLDER}[1m]"),  # the context tier carries over
     ("claude-opus-5-6-20261221", OLDER),
-    ("opus", OLDER),  # an alias means the newest active model of its family
-    ("opus[1m]", f"{OLDER}[1m]"),
     (OLDER, ""),  # every older one is dearer
     ("claude-opus-5", "claude-opus-4-7"),  # the inactive 4.8 is skipped
     ("claude-opus-4-8", "claude-opus-4-7"),  # a retired main model still has one
     ("claude-opus-4-6", ""),  # the only older one has a smaller window
     ("claude-fable-5-2", ""),  # 5.1 is dearer, and mythos is another family
     ("claude-sonnet-5-5", ""),  # dearer on cache reads alone still counts as dearer
-    ("haiku", ""),
     ("claude-opus-9", ""),  # unknown price
     ("llama3.2", ""),
     ("default", ""),
@@ -110,21 +114,40 @@ def test_auto_prefers_exact_date_and_rejects_ambiguous_dates(monkeypatch):
     assert resolve_fallback_model("auto", MAIN) == OLDER
     rows.append(_row(f"{MAIN}-20261220"))
     assert resolve_fallback_model("auto", MAIN) == ""
+
+
+@pytest.mark.parametrize("alias", ["opus", "sonnet", "haiku"])
+@pytest.mark.parametrize("tier", ["", "[1m]"])
+def test_alias_needs_explicit_fallback_with_stock_catalog(tmp_path, alias, tier):
+    registry = AgentRegistry(db_path=str(tmp_path / "agents.db"))
+    runtime_model_catalog.bind_registry(registry)
+    try:
+        assert resolve_fallback_model("auto", alias + tier) == ""
+        assert resolve_fallback_model(OLDER, alias + tier) == OLDER
+    finally:
+        runtime_model_catalog.reset_for_tests()
+        registry.close()
+
+
+@pytest.mark.parametrize("case", ["deactivated", "override"])
+def test_alias_cannot_be_inferred_from_active_rows(monkeypatch, case):
+    rows = [_row("claude-opus-6", active=int(case != "deactivated")), _row(MAIN), _row(OLDER)]
+    monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: rows)
+    if case == "override":
+        monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", OLDER)
     assert resolve_fallback_model("auto", "opus") == ""
+    # The explicit ID might coincide with the catalog's guess for this alias.
+    assert resolve_fallback_model(MAIN, "opus") == MAIN
 
 
 @pytest.mark.parametrize("invalid", [
     {"input_price": None}, {"cached_input_price": -1}, {"context_window": 0},
     {"context_window": None}, {"context_window": True},
 ])
-def test_auto_does_not_skip_invalid_newest_row(monkeypatch, invalid):
-    newest = {**_row("claude-opus-6"), **invalid}
-    rows = [newest, _row(MAIN), _row(OLDER)]
+def test_auto_rejects_invalid_main_row(monkeypatch, invalid):
+    rows = [{**_row(MAIN), **invalid}, _row(OLDER)]
     monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: rows)
-    assert resolve_fallback_model("auto", "opus") == ""
-    assert resolve_fallback_model("auto", "claude-opus-6") == ""
-    newest["active"] = 0
-    assert resolve_fallback_model("auto", "opus") == OLDER
+    assert resolve_fallback_model("auto", MAIN) == ""
 
 
 def test_explicit_smaller_window_is_used_and_logged(catalog, capsys):
@@ -173,7 +196,7 @@ def test_off_and_unset_mean_no_fallback(catalog, setting):
 
 
 @pytest.mark.parametrize("setting,main", [
-    (MAIN, MAIN), (f"{MAIN}[1m]", MAIN), ("opus", MAIN), (MAIN, "opus"),
+    (MAIN, MAIN), (f"{MAIN}[1m]", MAIN), ("opus", "opus[1m]"),
 ])
 def test_same_model_as_main_is_omitted(catalog, setting, main):
     assert resolve_fallback_model(setting, main) == ""
@@ -316,7 +339,8 @@ def _models(session):
 
 @pytest.mark.parametrize("config,expected", [
     ({}, (MAIN, OLDER)),
-    ({"model": "opus[1m]"}, ("opus[1m]", f"{OLDER}[1m]")),
+    ({"model": "opus[1m]"}, ("opus[1m]", None)),
+    ({"model": f"{MAIN}[1m]"}, (f"{MAIN}[1m]", f"{OLDER}[1m]")),
     ({"fallback_model": "off"}, (MAIN, None)),
     ({"fallback_model": MAIN}, (MAIN, None)),
     ({"fallback_model": "claude-sonnet-5-5"}, (MAIN, "claude-sonnet-5-5")),
@@ -332,8 +356,7 @@ def test_tmux_command_is_unchanged_for_an_unset_config(tmp_path, monkeypatch, ca
     assert "--fallback-model" not in session._build_claude_cmd()
 
 
-@pytest.mark.parametrize("setting,expected", [("auto", OLDER), ("off", None)])
-async def test_streaming_session_options(tmp_path, monkeypatch, catalog, setting, expected):
+async def _streaming_models(tmp_path, monkeypatch, setting):
     client = SimpleNamespace(connect=AsyncMock(side_effect=RuntimeError("captured")),
                              disconnect=AsyncMock())
     factory = MagicMock(return_value=client)
@@ -344,15 +367,15 @@ async def test_streaming_session_options(tmp_path, monkeypatch, catalog, setting
     with pytest.raises(RuntimeError):
         await session.connect()
     options = factory.call_args.args[0]
-    assert (options.model, options.fallback_model) == (MAIN, expected)
+    return options.model, options.fallback_model
 
 
-@pytest.mark.parametrize("config,expected", [
-    ({"fallback_model": "auto"}, OLDER),
-    ({"fallback_model": "auto", "provider_url": "https://proxy.example/v1"}, None),
-    ({}, None),
-])
-async def test_sdk_runner_options(monkeypatch, catalog, config, expected):
+@pytest.mark.parametrize("setting,expected", [("auto", OLDER), ("off", None)])
+async def test_streaming_session_options(tmp_path, monkeypatch, catalog, setting, expected):
+    assert await _streaming_models(tmp_path, monkeypatch, setting) == (MAIN, expected)
+
+
+async def _one_shot_models(monkeypatch, config):
     captured = []
 
     async def fake_query(*, prompt, options):
@@ -362,7 +385,41 @@ async def test_sdk_runner_options(monkeypatch, catalog, config, expected):
 
     monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
     await SDKRunner(SDKRunnerConfig(model=MAIN, **config)).run("test")
-    assert (captured[0].model, captured[0].fallback_model) == (MAIN, expected)
+    return captured[0].model, captured[0].fallback_model
+
+
+@pytest.mark.parametrize("config,expected", [
+    ({"fallback_model": "auto"}, OLDER),
+    ({"fallback_model": "auto", "provider_url": "https://proxy.example/v1"}, None),
+    ({}, None),
+])
+async def test_sdk_runner_options(monkeypatch, catalog, config, expected):
+    assert await _one_shot_models(monkeypatch, config) == (MAIN, expected)
+
+
+@pytest.mark.parametrize("selector", ENDPOINT_SELECTORS)
+@pytest.mark.parametrize("transport", ["tmux", "streaming", "one-shot"])
+@pytest.mark.parametrize("setting,expected", [("auto", None), ("vendor/other", "vendor/other")])
+async def test_inherited_endpoint_needs_explicit_fallback(
+    tmp_path, monkeypatch, catalog, selector, transport, setting, expected,
+):
+    endpoint = "https://proxy.example" if selector == "ANTHROPIC_BASE_URL" else "1"
+    monkeypatch.setenv(selector, endpoint)
+    if transport == "tmux":
+        models = _models(_tmux(tmp_path, monkeypatch, fallback_model=setting))
+    elif transport == "streaming":
+        models = await _streaming_models(tmp_path, monkeypatch, setting)
+    else:
+        models = await _one_shot_models(monkeypatch, {"fallback_model": setting})
+    assert models == (MAIN, expected)
+
+
+@pytest.mark.parametrize("disabled", ["0", "false", "no", "off", ""])
+def test_disabled_provider_switches_keep_auto(monkeypatch, catalog, disabled):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", " ")
+    for selector in claude_session_env.PROVIDER_SWITCHES:
+        monkeypatch.setenv(selector, disabled)
+    assert resolve_fallback_model("auto", MAIN) == OLDER
 
 
 def test_worker_sessions_keep_the_setting_across_a_daemon_restart(tmp_path):

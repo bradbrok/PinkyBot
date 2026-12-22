@@ -8,9 +8,11 @@ https://code.claude.com/docs/en/model-config#fallback-model-chains
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 
+from pinky_daemon import claude_session_env
 from pinky_daemon.runtime_model_catalog import (
     _RATE_FIELDS,
     incoherent_fields,
@@ -46,12 +48,7 @@ def _newest(rows: list[dict]) -> dict | None:
 
 
 def _find(model: str, rows: list[dict]) -> dict | None:
-    """Resolve identity before checking rates so a broken row cannot change the main model."""
-    if model in {"opus", "sonnet", "haiku"}:
-        return _newest([
-            row for row in rows
-            if row["active"] and _family_version(row["model_id"])[0] == model
-        ])
+    """Only look up full IDs. The catalog cannot tell which model an alias selects."""
     match = _CLAUDE_ID.fullmatch(model)
     if not match:
         return None
@@ -84,9 +81,9 @@ def resolve_fallback_model(
     """
     setting = (setting or OFF).strip()
     main_model = (main_model or "").strip()
-    custom = bool(provider_url or provider_key)
     if runtime != "claude_sdk" or setting == OFF or provider_url == "codex_cli":
         return ""
+    custom = claude_session_env.uses_custom_provider(os.environ, provider_url, provider_key)
     if custom and setting == AUTO:
         return ""
     if not main_model:
