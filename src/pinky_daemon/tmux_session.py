@@ -5694,6 +5694,7 @@ class TmuxSession(TransportReplacementMixin):
         scheduler_serialized: bool = False,
     ) -> bool:
         """Apply external-send side effects and enqueue one pane turn."""
+        await self._wait_for_model_switch()
         if self.state != SessionState.CONNECTED:
             _log(
                 f"tmux[{self.agent_name}]: not connected (state={self.state.value}), "

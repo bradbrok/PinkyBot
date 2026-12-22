@@ -854,6 +854,7 @@ class StreamingSession(TransportReplacementMixin):
             failed handoff so the broker never treats this exact message as
             consumed (the capability attr alone must not confirm).
         """
+        await self._wait_for_model_switch()
         if self.state != SessionState.CONNECTED or not self._client:
             _log(f"streaming[{self.agent_name}]: not connected, dropping message")
             return False
@@ -861,6 +862,7 @@ class StreamingSession(TransportReplacementMixin):
         if not await wait_for_api(self._config, "sdk-send"):
             return False
         await self._wait_for_initial_wake()
+        await self._wait_for_model_switch()
         if (not api_allows_submission(self._config, "sdk-send")
                 or self.state != SessionState.CONNECTED or not self._client):
             return False
@@ -930,6 +932,7 @@ class StreamingSession(TransportReplacementMixin):
         if not await wait_for_api(self._config, "sdk-internal"):
             raise RuntimeError("API listener unavailable; internal prompt refused")
         await self._wait_for_initial_wake()
+        await self._wait_for_model_switch()
         if not api_allows_submission(self._config, "sdk-internal"):
             raise RuntimeError("API listener stopped; internal prompt refused")
         if not self._client:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 import sqlite3
 from types import SimpleNamespace
@@ -420,6 +421,7 @@ async def test_codex_worker_never_passes_fallback(daemon, monkeypatch, route, se
 @pytest.mark.parametrize("transport", ["sdk", "tmux"])
 @pytest.mark.parametrize("case", [
     "changed", "unchanged", "busy", "unsaved", "refreshed", "provider", "blank",
+    "rejected", "arrival", "injection", "control", "failed", "stale", "slipped", "busy_same",
 ])
 async def test_live_model_switch_keeps_launch_flag_in_sync(daemon, monkeypatch, transport, case):
     d = daemon("off")
@@ -428,7 +430,7 @@ async def test_live_model_switch_keeps_launch_flag_in_sync(daemon, monkeypatch, 
     monkeypatch.setattr("pinky_daemon.fallback_model.list_provider_models", lambda _: ROWS)
     monkeypatch.setenv("PINKY_MODEL_RUNTIME_GUARD", "0")
     target = "claude-sonnet-5-5"
-    setting = OLDER if case in {"unchanged", "provider"} else "auto"
+    setting = OLDER if case in {"unchanged", "provider", "busy_same"} else "auto"
     d.agents.update("normal", runtime="claude_sdk", transport=transport,
                     model=MAIN, fallback_model=setting)
     config = StreamingSessionConfig(
@@ -442,7 +444,8 @@ async def test_live_model_switch_keeps_launch_flag_in_sync(daemon, monkeypatch, 
         config.provider_url = "https://proxy.example/v1"
         d.agents.update("normal", provider_url=config.provider_url, provider_model=MAIN)
     launches = []
-    live = AsyncMock(return_value="live")
+    live = AsyncMock(return_value=True)
+    delivered = []
     if transport == "tmux":
         session = TmuxSession(config, tmux_control=_make_mock_tmux())
         monkeypatch.setattr(session, "_has_prior_transcript", lambda: True)
@@ -461,8 +464,10 @@ async def test_live_model_switch_keeps_launch_flag_in_sync(daemon, monkeypatch, 
 
         def client(options):
             launches.append((options.model, options.fallback_model, options.resume == "transcript"))
+            generation = len(launches)
             return SimpleNamespace(
                 connect=AsyncMock(), disconnect=AsyncMock(), set_model=live,
+                query=AsyncMock(side_effect=lambda text: delivered.append((generation, text))),
                 get_context_usage=AsyncMock(return_value={"maxTokens": 1_000_000}),
             )
 
@@ -480,40 +485,139 @@ async def test_live_model_switch_keeps_launch_flag_in_sync(daemon, monkeypatch, 
         d.agents.update("normal", fallback_model="off")
         d.app.state._refresh_streaming_launch_config("normal", session)
     switch = closure(d.app, "set_streaming_model")
-    if case in {"busy", "unsaved", "blank"}:
-        if case == "blank":
-            target = " "
-        if case == "busy":
-            if transport == "tmux":
-                _seed_inflight(session, meta={"platform": "telegram", "chat_id": "1"})
-            else:
-                session._pending_chats.append(("telegram", "1", ""))
+    handle = session.resume_handle
+
+    async def change():
+        return await switch("normal", SetModelRequest(model=target))
+
+    def assert_handle_kept():
+        assert session.resume_handle == handle
+        assert d.agents.get_streaming_session_id("normal", label="main") == handle
+
+    def start_turn(*args, **kwargs):
+        if transport == "tmux":
+            _seed_inflight(session, meta={"platform": "telegram", "chat_id": "1"})
+        else:
+            session._pending_chats.append(("telegram", "1", ""))
+        return True
+
+    if case in {"blank", "rejected"}:
+        target = " " if case == "blank" else "unknown-model"
+        if transport == "tmux":
+            session._tmux.capture_pane.return_value = SimpleNamespace(
+                ok=True, stdout="Invalid model name",
+            )
+        else:
+            live.side_effect = RuntimeError("unknown model")
         with pytest.raises(HTTPException) as exc:
-            await switch("normal", SetModelRequest(model=target))
-        assert exc.value.status_code == (400 if case == "blank" else 409)
-        assert d.agents.get("normal").model == MAIN
+            await change()
+        assert exc.value.status_code == (500 if transport == "sdk" and case == "rejected" else 400)
+        if case == "rejected":
+            live.assert_awaited_once()
+        assert d.agents.get("normal").model == session._config.model == MAIN
         assert len(launches) == 1
-        live.assert_not_awaited()
+        assert_handle_kept()
         return
 
-    result = await switch("normal", SetModelRequest(model=target))
-    assert d.agents.get("normal").model == target
+    if case == "stale":
+        session.last_active += 86400
+    if case in {"busy", "busy_same", "slipped"}:
+        if case == "slipped":
+            live.side_effect = start_turn
+        else:
+            start_turn()
+        result = await change()
+        assert not result["restarted"] and result["applied"] == "pending_restart"
+        assert live.await_count == int(case == "slipped")
+        assert d.agents.get("normal").model == session._config.model == target
+        assert session._inflight_metas if transport == "tmux" else session._pending_chats
+        assert len(launches) == 1
+        assert_handle_kept()
+        return
+
+    if case == "failed":
+        monkeypatch.setattr(session, "connect", AsyncMock(side_effect=RuntimeError("no launch")))
+        with pytest.raises(HTTPException) as exc:
+            await change()
+        assert exc.value.status_code == 500 and "Failed to restart" in exc.value.detail
+        live.assert_awaited_once()
+        assert d.agents.get("normal").model == target
+        assert_handle_kept()
+        return
+
+    if case in {"arrival", "injection", "control"}:
+        paused, release = asyncio.Event(), asyncio.Event()
+        reconnect = session.connect
+
+        async def hold(*args, **kwargs):
+            paused.set()
+            await release.wait()
+            if case == "control":
+                return True
+            await reconnect()
+
+        if case == "control":
+            live.side_effect = hold
+        else:
+            monkeypatch.setattr(session, "connect", hold)
+        switching = asyncio.create_task(change())
+        await asyncio.wait_for(paused.wait(), 3)
+        if case == "injection":
+            send = d.app.state.broker.inject_agent_message("peer", "normal", "during change")
+        else:
+            send = session.send("during change")
+        arriving = asyncio.create_task(send)
+        await asyncio.sleep(0)
+        held = not arriving.done()
+        release.set()
+        result, accepted = await asyncio.wait_for(asyncio.gather(switching, arriving), 3)
+        assert held
+        assert accepted.delivered if case == "injection" else accepted
+        if transport == "tmux":
+            await session._deliver_turn(session._message_queue.get_nowait())
+            session._tmux.paste_text.assert_awaited_once()
+            assert session._tmux.paste_text.await_args.args[0].endswith("during change")
+            assert session._message_queue.empty()
+        else:
+            assert len(delivered) == 1 and delivered[0][0] == 2
+            assert delivered[0][1].endswith("during change")
+    else:
+        result = await change()
+    assert d.agents.get("normal").model == session._config.model == target
+    live.assert_awaited_once()
+    assert live.await_args.args[0] == (target if transport == "sdk" else f"/model {target}")
     if transport == "sdk":
         assert session._reported_context_max_tokens == 0
     if case == "unchanged":
         assert not result["restarted"] and result["applied"] == "live"
-        assert session._config.model == target
-        assert live.await_args.args[0] == (target if transport == "sdk" else f"/model {target}")
         assert len(launches) == 1
     else:
         assert result["restarted"] and result["applied"] == "restarted"
         assert result["restart_reason"] == "fallback_change"
-        live.assert_not_awaited()
         assert launches[1:] == [(target, None, True)]
-        assert d.agents.get_streaming_session_id("normal", label="main") == session.resume_handle
+        assert_handle_kept()
         if case == "changed":
             await switch("normal", SetModelRequest(model=MAIN))
             assert launches[2:] == [(MAIN, OLDER, True)]
+
+
+async def test_sdk_window_change_still_requires_save(daemon):
+    d = daemon("off")
+    d.agents.update("normal", runtime="claude_sdk", transport="sdk", model=MAIN)
+    ss = StreamingSession(StreamingSessionConfig(agent_name="normal", model=MAIN))
+    ss._state_machine._state = SessionState.CONNECTED
+    ss._launched_fallback_model = OLDER
+    ss._client = SimpleNamespace(
+        set_model=AsyncMock(), get_context_usage=AsyncMock(return_value={"maxTokens": 1_000_000}),
+    )
+    d.app.state.broker.register_streaming("normal", ss, label="main")
+    with pytest.raises(HTTPException) as exc:
+        await closure(d.app, "set_streaming_model")(
+            "normal", SetModelRequest(model="claude-haiku-4-5"),
+        )
+    assert exc.value.status_code == 409
+    assert d.agents.get("normal").model == MAIN
+    ss._client.set_model.assert_not_awaited()
 
 
 # ── A fallback turn never becomes the agent's model ────────────────────────

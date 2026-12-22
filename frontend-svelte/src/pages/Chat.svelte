@@ -1107,7 +1107,14 @@
             } else {
                 addLocalMessage({ role: 'system', content: `Model switched to ${selectedModel} (mid-session, no restart needed)` });
             }
-        } catch {
+        } catch (error) {
+            // Only a missing session needs the settings-only route. A live
+            // rejection must leave the saved model untouched.
+            if (!error.message.startsWith('404:')) {
+                toast(`Failed to update model: ${error.message}`, 'error');
+                savingModel = false;
+                return;
+            }
             try {
                 await api('PUT', `/agents/${activeAgent}`, { model: selectedModel });
                 addLocalMessage({ role: 'system', content: `Model set to ${selectedModel} (takes effect on next session)` });

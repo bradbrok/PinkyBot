@@ -31,6 +31,7 @@ from pinky_daemon.auth_relay import coordinator as _auth_relay
 from pinky_daemon.auth_relay import extract_auth_code
 from pinky_daemon.message_context_store import MessageContextStore
 from pinky_daemon.session_identity import is_main_session_label, unsupported_tmux_label
+from pinky_daemon.transport import TransportReplacementMixin
 from pinky_daemon.transport_state import SessionState
 
 # Bounded wait for an in-flight reconnect/restart to complete before we drop an
@@ -2214,6 +2215,9 @@ class MessageBroker:
         # target defaults to main. The original key must survive every await.
         label = "main" if mapped == "" else mapped
         streaming = self._get_streaming_session(agent_name, message.chat_id, label)
+        if (isinstance(streaming, TransportReplacementMixin)
+                and streaming.state != SessionState.CONNECTED):
+            await streaming._wait_for_model_switch()
 
         async def ensure(target):
             if target == mapped:
@@ -2468,6 +2472,9 @@ class MessageBroker:
         web-render-only and never receives route-back metadata here.
         """
         streaming = self._get_streaming_session(to_agent)
+        if (isinstance(streaming, TransportReplacementMixin)
+                and streaming.state != SessionState.CONNECTED):
+            await streaming._wait_for_model_switch()
         if not streaming or streaming.state != SessionState.CONNECTED:
             self._stats["routed_failed"] += 1
             _log(f"broker: can't deliver agent message to {to_agent} — not connected")

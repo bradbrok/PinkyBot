@@ -75,6 +75,7 @@ import asyncio
 import inspect
 import os
 from collections.abc import Awaitable, Callable
+from functools import cached_property
 from typing import Any, Protocol, runtime_checkable
 
 from pinky_daemon.transport_state import SessionState
@@ -92,6 +93,16 @@ class TransportReplacementMixin:
     move the prerequisite check behind teardown by composing ``disconnect`` and
     ``connect`` itself.
     """
+
+    @cached_property
+    def _model_switch_lock(self) -> asyncio.Lock:
+        """Keep new submissions behind a live model control and any ensuing resume."""
+        return asyncio.Lock()
+
+    async def _wait_for_model_switch(self) -> None:
+        if self._model_switch_lock.locked():
+            async with self._model_switch_lock:
+                pass
 
     def _preflight_transport_replacement(self) -> None:
         """Prove that a replacement may be started without mutating transport."""
