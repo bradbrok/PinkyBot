@@ -7,6 +7,7 @@
     import ChatInput from '../components/ChatInput.svelte';
     import TmuxPaneModal from '../components/TmuxPaneModal.svelte';
     import { api, sse } from '../lib/api.js';
+    import { createModelPicker } from '../lib/chatModel.js';
     import { toast } from '../lib/stores.js';
     import {
         parseBrokerMessage, groupByAgent, sortMessages,
@@ -143,6 +144,13 @@
     let contextNudgePct = 80;
     let softNudgePct = 35;
     let savingModel = false;
+    const modelPicker = createModelPicker({
+        api,
+        onChange(model, pending) {
+            selectedModel = model;
+            savingModel = pending;
+        },
+    });
     let savingEffort = false;
     let savingNudge = false;
     let savingSoftNudge = false;
@@ -434,6 +442,7 @@
         if (!activeSession) return;
 
         const requestSeq = ++chatRefreshSeq;
+        const applyModelPoll = modelPicker.startPoll();
         const sessionId = activeSession;
         const agentName = activeAgent || agentFromSessionId(sessionId);
         const sessionRecord = sessionsList.find((s) => s.id === sessionId) || null;
@@ -598,7 +607,7 @@
         try {
             const agentData = await api('GET', `/agents/${agentName}`);
             if (requestSeq !== chatRefreshSeq || sessionId !== activeSession) return;
-            if (agentData.model && !selectedModel) selectedModel = agentData.model;
+            applyModelPoll(agentData.model);
             // Don't clobber the dropdown while a save is in flight — the
             // session-level GET below refines this with the effective value.
             if (agentData.thinking_effort && !savingEffort) selectedEffort = agentData.thinking_effort;
@@ -853,7 +862,7 @@
         const switchSeq = ++sessionSwitchSeq;
         activeSession = id;
         activeAgent = agentName || null;
-        selectedModel = '';
+        modelPicker.reset(agentsList.find(a => a.name === activeAgent)?.model);
         if (!applyCachedSessionState(id)) {
             persistedMessages = [];
             localMessages = [];
@@ -1088,29 +1097,22 @@
         archiving = false;
     }
 
-    async function saveModel() {
-        if (!activeAgent || !selectedModel) return;
-        savingModel = true;
-        try {
-            const result = await api('POST', `/agents/${activeAgent}/streaming/model`, { model: selectedModel });
-            if (result.restarted) {
-                addLocalMessage({ role: 'system', content: `Model changed to ${selectedModel} \u2014 session restarted for new context window (${result.old_turns} turns saved)` });
-                await refreshChat();
-                await refreshSessions();
-            } else if (result.applied === 'pending_restart') {
-                addLocalMessage({ role: 'system', content: `Model set to ${selectedModel} \u2014 session busy, applies on next restart` });
-            } else {
-                addLocalMessage({ role: 'system', content: `Model switched to ${selectedModel} (mid-session, no restart needed)` });
-            }
-        } catch {
-            try {
-                await api('PUT', `/agents/${activeAgent}`, { model: selectedModel });
-                addLocalMessage({ role: 'system', content: `Model set to ${selectedModel} (takes effect on next session)` });
-            } catch (e) {
-                toast(`Failed to update model: ${e.message}`, 'error');
-            }
+    async function saveModel(event) {
+        const model = event.currentTarget.value;
+        if (!activeAgent || !model || savingModel) return;
+        const switchSeq = sessionSwitchSeq;
+        const isCurrent = () => switchSeq === sessionSwitchSeq;
+        const result = await modelPicker.save({ agent: activeAgent, model, isCurrent });
+        if (!isCurrent() || !result) return;
+        if (result.error) {
+            toast(result.error, 'error');
+            return;
         }
-        savingModel = false;
+        addLocalMessage({ role: 'system', content: result.message });
+        if (result.restarted) {
+            await refreshChat();
+            if (isCurrent()) await refreshSessions();
+        }
     }
 
     async function saveNudge() {
@@ -1346,6 +1348,7 @@
     });
 
     onDestroy(() => {
+        sessionSwitchSeq += 1;
         clearInterval(refreshInterval);
         stopChatPolling();
         stopActivityPolling();
