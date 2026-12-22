@@ -275,7 +275,9 @@ from pinky_daemon.sessions import (
     SessionState,
     SessionType,
     is_purgeable_legacy_session,
-    resolved_runtime,
+)
+from pinky_daemon.sessions import (
+    resolved_runtime as _resolved_runtime,
 )
 from pinky_daemon.shared_mcp import (
     SHARED_MCP_HOST,
@@ -4094,7 +4096,7 @@ def create_api(
         return os.environ.get("PINKY_SESSION_CLASS_REBUILD", "0") == "1"
 
     def _runtime_transport(agent):
-        runtime = resolved_runtime(agent)
+        runtime = _resolved_runtime(agent)
         transport = (getattr(agent, "transport", "") or "sdk").strip() or "sdk"
         if runtime == "opencode":
             if os.environ.get("PINKY_ENABLE_OPENCODE", "0") == "1":
@@ -4127,7 +4129,7 @@ def create_api(
 
     def _effective_launch_model(agent):
         url, key, provider_model = _resolve_agent_provider(agent)
-        runtime = resolved_runtime(agent)
+        runtime = _resolved_runtime(agent)
         model = (agent.model or provider_model if runtime == "codex_cli" and
                  not (agent.provider_ref or "").strip() else provider_model or agent.model)
         return ("codex_cli" if runtime == "codex_cli" else url), key, model
@@ -4217,7 +4219,7 @@ def create_api(
             ss._reported_context_max_tokens = 0
         ss._config.model = model
         ss._config.fallback_model = agent.fallback_model
-        ss._config.runtime = resolved_runtime(agent)
+        ss._config.runtime = _resolved_runtime(agent)
         ss._config.provider_url = provider_url
         ss._config.provider_key = provider_key
         ss._config.thinking_effort = effort
@@ -4526,7 +4528,7 @@ def create_api(
                 commit
                 and agent
                 and (
-                    resolved_runtime(agent) == "codex_cli"
+                    _resolved_runtime(agent) == "codex_cli"
                     or WatchdogConfig.from_raw(
                         getattr(agent, "watchdog_config", None)
                     ).mcp_recover
@@ -4541,7 +4543,7 @@ def create_api(
                     "confirm your MCP transport re-bound to the current gateway, "
                     "then continue normally. Do not mention this unless it fails."
                 )
-                if resolved_runtime(agent) == "codex_cli":
+                if _resolved_runtime(agent) == "codex_cli":
                     probe_directive += " " + MCP_ATTACH_FAILURE_PROTOCOL
                 wake_ctx = (
                     f"{probe_directive}\n\n{wake_ctx}" if wake_ctx else probe_directive
@@ -8050,7 +8052,7 @@ npm run build</pre>
             session_id=worker_id,
             model=_clone_provider_model or agent.model,
             fallback_model=agent.fallback_model,
-            runtime=resolved_runtime(agent),
+            runtime=_resolved_runtime(agent),
             soul=agent.soul,
             working_dir=main_session.working_dir,
             allowed_tools=agent.allowed_tools or None,
@@ -13519,7 +13521,7 @@ npm run build</pre>
                 raise HTTPException(409, "Agent missing or disabled")
             url, key, _ = _effective_launch_model(agent)
             fallback = resolve_fallback_model(
-                agent.fallback_model, req.model, runtime=resolved_runtime(agent),
+                agent.fallback_model, req.model, runtime=_resolved_runtime(agent),
                 provider_url=url, provider_key=key,
             )
             if fallback != launched:
@@ -14539,7 +14541,7 @@ npm run build</pre>
             session_id=session_id,
             model=_spawn_provider_model or agent.model,
             fallback_model=agent.fallback_model,
-            runtime=resolved_runtime(agent),
+            runtime=_resolved_runtime(agent),
             soul=agent.soul,
             working_dir=str(work_dir),
             allowed_tools=agent.allowed_tools or None,
