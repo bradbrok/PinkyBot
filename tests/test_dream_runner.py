@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import io
 import json
 import os
 import re
@@ -301,7 +302,12 @@ class TestBuildKGLLMCaller:
             caller = runner._build_kg_llm_caller(_FakeAgentConfig())
             assert caller is not None
             assert caller("extract triples") == "ok"
-            assert captured["body"]["model"] == "claude-haiku-4-5"
+            assert captured["body"] == {
+                "model": "claude-haiku-5-5",
+                "max_tokens": 11000,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": "extract triples"}],
+            }
             assert captured["headers"]["x-api-key"] == "sk-from-settings"
         finally:
             os.unlink(path)
@@ -311,9 +317,11 @@ class TestBuildKGLLMCaller:
         [
             ("claude-settings-model", "claude-env-model", "claude-settings-model"),
             ("", "claude-env-model", "claude-env-model"),
-            ("  ", "  ", "claude-haiku-4-5"),
+            ("  ", "  ", "claude-haiku-5-5"),
+            ("", "claude-haiku-4-5", "claude-haiku-4-5"),
+            ("claude-haiku-5-5", "", "claude-haiku-5-5"),
         ],
-        ids=("settings-override", "environment-fallback", "blank-default"),
+        ids=("settings-override", "environment-fallback", "blank-default", "rollback", "explicit"),
     )
     def test_resolves_configurable_model(
         self, monkeypatch, settings_model, env_model, expected
@@ -332,7 +340,7 @@ class TestBuildKGLLMCaller:
                 return json.dumps({"content": [{"type": "text", "text": "ok"}]}).encode()
 
         def _fake_urlopen(req, timeout=None):
-            captured["body"] = json.loads(req.data.decode())
+            captured["body"] = req.data
             return _FakeResp()
 
         def _setting_provider(key):
@@ -347,7 +355,16 @@ class TestBuildKGLLMCaller:
             caller = runner._build_kg_llm_caller(_FakeAgentConfig())
             assert caller is not None
             assert caller("extract triples") == "ok"
-            assert captured["body"]["model"] == expected
+            overridden = bool(settings_model.strip() or env_model.strip())
+            body = {
+                "model": expected,
+                "max_tokens": 8192 if overridden else 11000,
+                "messages": [{"role": "user", "content": "extract triples"}],
+            }
+            if overridden:
+                assert captured["body"] == json.dumps(body).encode()
+            else:
+                assert json.loads(captured["body"]) == {**body, "thinking": {"type": "disabled"}}
         finally:
             os.unlink(path)
 
@@ -407,6 +424,28 @@ class TestKGCallerRetry:
             setting_provider=lambda key: "sk" if key == "ANTHROPIC_API_KEY" else "",
         )
         return runner._build_kg_llm_caller(_FakeAgentConfig()), path
+
+    @pytest.mark.parametrize("reason", ["end_turn", "refusal", "max_tokens"])
+    def test_text_after_thinking_and_safe_stop_log(self, monkeypatch, capsys, reason):
+        response = {
+            "stop_reason": reason,
+            "content": [
+                {"type": "thinking", "thinking": "private thought"},
+                {"type": "text", "text": "private reply"},
+            ],
+        }
+        encoded = json.dumps(response).encode()
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: io.BytesIO(encoded))
+        caller, path = self._caller(monkeypatch)
+        try:
+            assert caller("private prompt") == "private reply"
+            err = capsys.readouterr().err
+            if reason == "end_turn":
+                assert err == ""
+            else:
+                assert err.splitlines() == [f"dream-runner: KG stop_reason={reason}"]
+        finally:
+            os.unlink(path)
 
     def test_retries_timeout_then_succeeds(self, monkeypatch):
         calls = {"n": 0}
