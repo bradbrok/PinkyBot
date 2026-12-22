@@ -38,7 +38,9 @@ dependencies = [
     "fastapi>=0.135",
     "uvicorn>=0.44",
     "websockets>=15.0",
-    "claude-agent-sdk>=0.2.201,<0.3",
+    # Exact: the SDK bundles a CLI, and resume_recovery accepts only the version it was
+    # checked against. Change both together, with EXPECTED_SDK_VERSION and uv.lock.
+    "claude-agent-sdk==0.2.202",
     "Pillow>=10.0",
     # Federation crypto (sealed_box_v1): X25519, Ed25519, HKDF, XChaCha20-Poly1305.
     "cryptography>=41.0",
