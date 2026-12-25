@@ -3237,7 +3237,7 @@ class AgentScheduler:
     @staticmethod
     def _wake_prompt(schedule) -> str:
         """The exact prompt text a schedule's wake delivers to the transport."""
-        return schedule.prompt or f"Scheduled wake: {schedule.name}"
+        return (schedule.prompt or "").strip("\n") or f"Scheduled wake: {schedule.name}"
 
     @staticmethod
     def _stale_drop_timestamp(timestamp: float) -> str:
