@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -300,15 +301,21 @@ async def test_old_file_cannot_claim_or_advance_new_binding(harness, tmp_path):
     assert receipt.result()
 
 
-@pytest.mark.parametrize("invalid", ["old", "other_session"])
+@pytest.mark.parametrize("invalid", ["old", "other_session", "no_zone", "malformed"])
 async def test_rejected_bound_dequeue_still_advances_queue(harness, tmp_path, invalid):
     session = harness.session
     _switch(harness, harness.transcript)
     _, receipt = await _send(harness, FIRST, "first")
     await _rows(harness, _enqueue(FIRST), _enqueue("other"))
     _switch(harness, tmp_path / "next.jsonl")
-    old = datetime.fromtimestamp(harness.clock.now - 1, UTC).isoformat()
-    fields = {"timestamp": old} if invalid == "old" else {"sessionId": "foreign"}
+    # Even a future timestamp cannot establish ordering without a time zone.
+    future = datetime.fromtimestamp(harness.clock.now + 86400, UTC)
+    fields = {
+        "old": {"timestamp": datetime.fromtimestamp(harness.clock.now - 1, UTC).isoformat()},
+        "other_session": {"sessionId": "foreign"},
+        "no_zone": {"timestamp": future.replace(tzinfo=None).isoformat()},
+        "malformed": {"timestamp": "invalid"},
+    }[invalid]
     await _rows(harness, dict(_dequeue(), **fields), dict(_user(FIRST), **fields))
     assert not receipt.done()
     assert [e.content for e in session._pane_queue_operations] == ["other"]
@@ -316,6 +323,43 @@ async def test_rejected_bound_dequeue_still_advances_queue(harness, tmp_path, in
     assert not session._pane_queue_operations and not receipt.done()
     await _rows(harness, _enqueue(FIRST), _dequeue())
     assert receipt.result()
+
+
+async def test_unbound_paste_cannot_claim_dequeue_in_new_file(harness, tmp_path):
+    session = harness.session
+    assert not session._bound_transcript_session_id
+    _, first = await _send(harness, FIRST, "first")
+    await _rows(harness, _enqueue(FIRST))
+    assert len(session._pane_queue_operations) == 1
+    _switch(harness, tmp_path / "new.jsonl")
+    await _rows(harness, _dequeue(), _user(FIRST))
+    assert not first.done() and not session._pane_queue_operations
+
+    harness.clock.now += 599
+    _, second = await _send(harness, SECOND, "second")
+    assert _pastes(harness) == [FIRST]
+    harness.clock.now += 1
+    await _settle()
+    assert _pastes(harness) == [FIRST, SECOND]
+    await _rows(harness, _enqueue(SECOND), _dequeue(), _user(SECOND))
+    assert second.result() and not first.done()
+
+
+async def test_row_without_session_id_cannot_cross_session_rebind(harness, tmp_path, monkeypatch):
+    session = harness.session
+    assert session.set_transcript_path(harness.transcript, session_id="previous")
+    # A fresh launch retains the old binding until its first hook arrives.
+    # Drive the tailer by hand so the paste lands inside that window.
+    await session._stop_tailer()
+    monkeypatch.setattr(session._tailer, "start", AsyncMock())
+    monkeypatch.setattr(session, "_delayed_first_bind_recovery", AsyncMock())
+    await session._start_tailer()
+    _, receipt = await _send(harness, FIRST, "first")
+    assert session._scheduler_pending_turns[-1].transcript_session_id_at_paste == "previous"
+    _switch(harness, tmp_path / "new.jsonl")
+    await _rows(harness, _user(FIRST))
+    assert not receipt.done()
+    assert not rows(harness.registry)[0]["user_message_observed_at"]
 
 
 @pytest.mark.parametrize("kind", ["queue", "user", "fold", "attachment"])
