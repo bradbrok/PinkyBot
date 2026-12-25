@@ -3237,7 +3237,12 @@ class AgentScheduler:
     @staticmethod
     def _wake_prompt(schedule) -> str:
         """The exact prompt text a schedule's wake delivers to the transport."""
-        return (schedule.prompt or "").rstrip() or f"Scheduled wake: {schedule.name}"
+        prompt = schedule.prompt or ""
+        text = prompt.rstrip()
+        # A backslash immediately before Enter makes the client insert a line break.
+        if text.endswith("\\"):
+            text = prompt
+        return text or f"Scheduled wake: {schedule.name}"
 
     @staticmethod
     def _stale_drop_timestamp(timestamp: float) -> str:

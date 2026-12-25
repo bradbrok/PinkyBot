@@ -182,6 +182,47 @@ async def test_client_receipt_releases_next_wake_in_same_minute(harness, schedul
     assert read(second.id, now).accepted_at
 
 
+# In these captures the client kept the whitespace inside the envelope
+# except for the single final LF in base_edge_lf.
+_EDGE = "a\nb\nc\\\n "
+_WRAPPED = "a\nb\nc\nd\\  "
+_PATH = "Report\nStatus\nPath C:\\\n  "
+
+
+@pytest.mark.parametrize(
+    "stored, recorded, early",
+    [
+        pytest.param(_EDGE, _wrapped("a\nb\nc\\\n "), True, id="base_edge-early"),
+        pytest.param(_EDGE, _wrapped("a\nb\nc\\\n "), False, id="base_edge"),
+        pytest.param("a\nb\nc\\\n", _wrapped("a\nb\nc\\"), False, id="base_edge_lf"),
+        pytest.param(_WRAPPED, _wrapped("a\nb\nc\nd\\  "), True, id="base_wrapped-early"),
+        pytest.param(_WRAPPED, _wrapped("a\nb\nc\nd\\  "), False, id="base_wrapped"),
+        pytest.param(_PATH, _wrapped("Report\nStatus\nPath C:\\\n  "), True, id="base_path-early"),
+        pytest.param(_PATH, _wrapped("Report\nStatus\nPath C:\\\n  "), False, id="base_path"),
+    ],
+)
+async def test_preserve_whitespace_after_backslash(harness, scheduler, stored, recorded, early):
+    schedule = _schedule(harness, stored)
+    now = harness.clock.now
+
+    async def paste(text, *, enter):
+        if early and text == stored:
+            await _rows(harness, _user(recorded))
+        return TmuxCommandResult(0, "", "")
+
+    harness.control.paste_text.side_effect = paste
+    await scheduler._check_schedules(now)
+    await _settle()
+    assert _pastes(harness) == [stored]
+    if not early:
+        await _rows(harness, _user(recorded))
+    row = harness.registry.get_schedule_wake_by_fire(schedule.id, now)
+    assert row.pasted_prompt == stored and row.accepted_at
+    if stored.endswith("\n"):
+        (trace,) = trace_rows(harness.registry)
+        assert trace["accept_evidence"] == "folded_user_row"
+
+
 async def test_delayed_echo_of_dequeued_fire_cannot_confirm_next_fire(harness, scheduler):
     schedule = _schedule(harness, FIRST + "\n")
     read = harness.registry.get_schedule_wake_by_fire
@@ -207,6 +248,7 @@ async def test_delayed_echo_of_dequeued_fire_cannot_confirm_next_fire(harness, s
 @pytest.mark.parametrize(
     "stored, expected, recorded",
     [
+        pytest.param("read a\\b\n", "read a\\b", "read a\\b", id="internal-backslash"),
         pytest.param("\n  run task  ", "\n  run task", "\n  run task", id="leading-blanks"),
         pytest.param(
             "line1\n\nline2\nline3\t\n",
