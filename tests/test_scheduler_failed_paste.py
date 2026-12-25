@@ -51,11 +51,13 @@ async def test_failed_paste_across_restart(harness, monkeypatch, stage, error, r
     monkeypatch.setattr(session, "disconnect", AsyncMock())
     owner = ScheduleWakeReceipt(registry, pending.schedule_id, pending.fired_at)
     receipt = await session.send_scheduler_prompt(pending.prompt, on_accept=owner.accept)
+    turn = session._scheduler_pending_turns[-1]
     assert await receipt is False
     await _settle()
     assert commands[-1] == stage
     assert not read().accepted_at
     assert bool(read().pasted_at) is not retry
+    assert turn.pane_delivery_started is not retry
 
     delivered = []
 

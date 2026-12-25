@@ -1924,6 +1924,7 @@ class _QueuedTurn:
     # to prove that one complete user row belongs to this paste, rather than
     # accepting matching text retained from an older occurrence.
     transcript_path_at_paste: Path | None = None
+    transcript_session_id_at_paste: str = ""
     transcript_file_identity_at_paste: tuple[int, int] | None = None
     transcript_offset_at_paste: int | None = None
     transcript_anchor_start_at_paste: int | None = None
@@ -10650,26 +10651,51 @@ class TmuxSession(TransportReplacementMixin):
     def _check_receipt_ticket(
         self,
         turn: _QueuedTurn,
-        kind: str,
+        kind: str | None,
         entry_offset: int | None,
         source_identity: _TranscriptSourceKey | None,
         ticket_offset: int | None,
         ticket_identity: _TranscriptSourceKey | None,
+        entry: dict | None = None,
     ) -> bool:
-        if self._transcript_entry_matches_ticket(
-            entry_offset=entry_offset, source_identity=source_identity,
-            ticket_offset=ticket_offset, ticket_identity=ticket_identity,
+        session = turn.transcript_session_id_at_paste
+        if ticket_identity is None or ticket_offset is None:
+            reason = "missing_ticket"
+        elif source_identity is None or entry_offset is None:
+            reason = "missing_source"
+        elif session and (
+            session != self._bound_transcript_session_id
+            or (entry and entry.get("sessionId", session) != session)
         ):
-            return True
-        if turn.scheduler_serialized:
-            if ticket_identity is None or ticket_offset is None:
-                reason = "missing_ticket"
-            elif source_identity is None or entry_offset is None:
-                reason = "missing_source"
-            elif source_identity != ticket_identity:
-                reason = "wrong_source"
-            else:
-                reason = "before_paste"
+            reason = "wrong_session"
+        elif source_identity == ticket_identity:
+            if entry_offset >= ticket_offset:
+                return True
+            reason = "before_paste"
+        elif (
+            not session
+            or turn.scheduler_marked_at is None
+            or not isinstance(self._tailer, TmuxTranscriptTailer)
+        ):
+            reason = "wrong_source"
+        else:
+            # Live dispatch already verified the current file. Offsets cannot
+            # cross an inode change. Use the client's millisecond time when
+            # present. A fold chain also requires its verified enqueue first.
+            stamp = entry.get("timestamp") if entry else None
+            if stamp is None:
+                return True
+            try:
+                written = datetime.fromisoformat(stamp)
+                if written.tzinfo is None:
+                    reason = "invalid_timestamp"
+                elif int(written.timestamp() * 1000) < int(turn.scheduler_marked_at * 1000):
+                    reason = "before_paste"
+                else:
+                    return True
+            except (ValueError, TypeError, OverflowError):
+                reason = "invalid_timestamp"
+        if turn.scheduler_serialized and kind is not None:
             _log(
                 f"tmux[{self.agent_name}]: SCHEDULER_RECEIPT_REJECTED row={kind} "
                 f"reason={reason} entry_offset={entry_offset} ticket_offset={ticket_offset}"
@@ -10679,6 +10705,7 @@ class TmuxSession(TransportReplacementMixin):
     def _live_user_row_matches_turn_ticket(
         self,
         turn: _QueuedTurn,
+        entry: dict,
         *,
         entry_offset: int | None,
         source_identity: tuple[int, int] | None,
@@ -10688,7 +10715,7 @@ class TmuxSession(TransportReplacementMixin):
         offset = turn.transcript_offset_at_paste
         if identity is not None and offset is not None:
             return self._check_receipt_ticket(
-                turn, "user", entry_offset, source_identity, offset, identity,
+                turn, "user", entry_offset, source_identity, offset, identity, entry,
             )
         cold_start = (
             turn.transcript_path_at_paste is not None
@@ -11258,10 +11285,9 @@ class TmuxSession(TransportReplacementMixin):
             holder.scheduler_marked_at is None
             or time.time() - holder.scheduler_marked_at < PASTE_HOLD_SECONDS
             or not holder.pane_delivery_recorded
-            or self._scheduler_turn_has_native_queue_evidence(holder)
         ):
             return True
-        # Late rows still belong to the original receipt. Do not expose a
+        # Leave native FIFO ownership intact for late dequeues. Do not expose a
         # second candidate that could claim the same exact or folded span.
         old, new = holder.prompt.strip("\n"), candidate.prompt.strip("\n")
         return old in new or new in old
@@ -11488,17 +11514,16 @@ class TmuxSession(TransportReplacementMixin):
                 except Exception:
                     _log(f"schedule fire trace callback failed ({type(exc).__name__})")
 
-    def _trace_observed_prompt(self, prompt, *, pointer) -> None:
+    def _trace_observed_prompt(self, prompt, *, pointer, entry=None) -> None:
         # Observe separately from the acceptance matcher: matching failure is
         # itself a diagnostic class. Do not grant or change receipt authority.
         occupied: list[tuple[int, int]] = []
         for turn in self._acceptance_candidates():
             if not turn.pane_delivery_started:
                 continue
-            if isinstance(pointer, dict) and not self._transcript_entry_matches_ticket(
-                entry_offset=pointer.get("offset"), source_identity=pointer.get("identity"),
-                ticket_offset=turn.transcript_offset_at_paste,
-                ticket_identity=turn.transcript_file_identity_at_paste,
+            if isinstance(pointer, dict) and not self._check_receipt_ticket(
+                turn, None, pointer.get("offset"), pointer.get("identity"),
+                turn.transcript_offset_at_paste, turn.transcript_file_identity_at_paste, entry,
             ):
                 continue
             if not occupied and self._transcript_prompt_matches(turn.prompt, prompt):
@@ -11646,6 +11671,25 @@ class TmuxSession(TransportReplacementMixin):
         entry_type = entry.get("type")
         if entry_type == "system":
             self._observe_compaction(entry)
+        if (
+            entry_type in ("queue-operation", "attachment", "user")
+            and isinstance(self._tailer, TmuxTranscriptTailer)
+            and source_identity is not None
+        ):
+            # Reject a stale descriptor even if it matches the original paste
+            # ticket. A foreign row must never add or consume a native FIFO slot.
+            try:
+                bound = self._tailer.transcript_path.stat()
+            except OSError:
+                return
+            if source_identity != (bound.st_dev, bound.st_ino):
+                kind = entry.get("operation") if entry_type == "queue-operation" else entry_type
+                if kind in ("user", "enqueue", "dequeue"):
+                    _log(
+                        f"tmux[{self.agent_name}]: SCHEDULER_RECEIPT_REJECTED row={kind} "
+                        f"reason=wrong_source entry_offset={entry_offset}"
+                    )
+                return
         if entry_type == "queue-operation":
             operation = entry.get("operation")
             if operation == "enqueue":
@@ -11665,6 +11709,7 @@ class TmuxSession(TransportReplacementMixin):
                     and not self._check_receipt_ticket(
                         turn, "enqueue", entry_offset, source_identity,
                         ticket.transcript_offset_at_paste, ticket.transcript_file_identity_at_paste,
+                        entry,
                     )
                 ):
                     # Preserve the native FIFO slot, without stealing the next
@@ -11686,11 +11731,10 @@ class TmuxSession(TransportReplacementMixin):
                     )
                 )
             elif operation == "dequeue" and self._pane_queue_operations:
-                queued_evidence = self._pane_queue_operations[0]
+                # A bound dequeue always consumes its slot. Rematching by
+                # content after Stop can jump to a later equal scheduler row.
+                queued_evidence = self._pane_queue_operations.popleft()
                 content = queued_evidence.content
-                # Dequeue rows are contentless. Their identity is the exact FIFO
-                # occurrence captured at enqueue, never a fresh content match:
-                # rematching after Stop can jump to a later equal scheduler row.
                 turn = (
                     None if queued_evidence.retired else queued_evidence.turn
                 )
@@ -11699,11 +11743,11 @@ class TmuxSession(TransportReplacementMixin):
                     and queued_evidence.ticket_identity is not None
                     and not self._check_receipt_ticket(
                         turn, "dequeue", entry_offset, source_identity,
-                        queued_evidence.ticket_offset, queued_evidence.ticket_identity,
+                        queued_evidence.ticket_offset, queued_evidence.ticket_identity, entry,
                     )
                 ):
+                    turn.pane_queue_enqueued = False
                     return
-                self._pane_queue_operations.popleft()
                 accepted = self._mark_transport_accepted(
                     turn, evidence="queue_dequeue",
                 )
@@ -11757,7 +11801,7 @@ class TmuxSession(TransportReplacementMixin):
         if entry_type == "user":
             prompt = self._transcript_user_text(entry)
             if prompt is not None:
-                self._trace_observed_prompt(prompt, pointer={
+                self._trace_observed_prompt(prompt, entry=entry, pointer={
                     "path": getattr(self._tailer, "transcript_path", ""),
                     "offset": entry_offset,
                     "identity": source_identity,
@@ -11796,7 +11840,7 @@ class TmuxSession(TransportReplacementMixin):
                 turn = self._match_acceptance_content(prompt)
                 if turn is not None:
                     if self._live_user_row_matches_turn_ticket(
-                        turn,
+                        turn, entry,
                         entry_offset=entry_offset,
                         source_identity=source_identity,
                     ):
@@ -11809,6 +11853,7 @@ class TmuxSession(TransportReplacementMixin):
                         if not self._check_receipt_ticket(
                             folded_turn, "folded_user", entry_offset, source_identity,
                             ticket.transcript_offset_at_paste, ticket.transcript_file_identity_at_paste,
+                            entry,
                         ):
                             continue
                         self._mark_transport_accepted(
@@ -12644,6 +12689,7 @@ class TmuxSession(TransportReplacementMixin):
                     if callable(mark_pasted):
                         if not mark_pasted(self._scheduler_paste_session_id, turn.prompt):
                             raise RuntimeError("scheduler paste marker refused exact fire")
+                        turn.transcript_session_id_at_paste = self._bound_transcript_session_id
                         turn.scheduler_marked_at = time.time()
                     turn.scheduler_redelivery_paste = None
                     turn.pane_delivery_started = True

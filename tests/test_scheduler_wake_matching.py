@@ -1,12 +1,13 @@
 """A missing receipt must not starve an independent scheduled paste."""
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 
 from pinky_daemon.scheduler import AgentScheduler
 from pinky_daemon.tmux_session import TmuxCommandResult
-from tests.test_schedule_fire_trace import fire
+from tests.test_schedule_fire_trace import fire, rows
 from tests.test_scheduler_busy_bound import fire as hourly_fire
 from tests.test_scheduler_unreceipted_paste import (
     FIRST,
@@ -60,7 +61,7 @@ async def test_hold_ambiguous_or_not_yet_due_paste(harness, blocked):
     if blocked == "native":
         await _rows(harness, {"type": "queue-operation", "operation": "enqueue", "content": FIRST})
     harness.clock.now += 4000
-    text = {"same": FIRST, "contained": FIRST + " now"}.get(blocked, SECOND)
+    text = {"same": FIRST, "native": FIRST + "\n", "contained": FIRST + " now"}.get(blocked, SECOND)
     _, new = await _send(
         harness,
         text,
@@ -170,6 +171,8 @@ async def test_consume_same_file_across_compaction(harness, shape, edge):
     assert receipt.done() and receipt.result()
     row = harness.registry.get_schedule_wake_by_fire(pending.schedule_id, pending.fired_at)
     assert row.accepted_at and row.pasted_prompt == prompt
+    if shape == "short":
+        assert rows(harness.registry)[0]["user_message_observed_at"] > 0
     assert _pastes(harness) == [prompt]
 
 
@@ -236,4 +239,147 @@ async def test_foreign_dequeue_cannot_consume_local_enqueue(harness):
     )
     assert not receipt.done()
     await _rows(harness, {"type": "queue-operation", "operation": "dequeue"})
+    assert receipt.result()
+
+
+def _enqueue(text):
+    return {"type": "queue-operation", "operation": "enqueue", "content": text}
+
+
+def _dequeue():
+    return {"type": "queue-operation", "operation": "dequeue"}
+
+
+def _switch(harness, path):
+    path.touch()
+    assert harness.session.set_transcript_path(path, session_id="run")
+    harness.transcript = path
+
+
+@pytest.mark.parametrize("switch", ["before_enqueue", "after_enqueue", "new_inode"])
+async def test_bound_queue_continues_across_switch(harness, tmp_path, switch):
+    session = harness.session
+    _switch(harness, harness.transcript)
+    await _rows(harness, _user("history" * 50))
+    _, first = await _send(harness, FIRST, "first")
+    if switch != "before_enqueue":
+        await _rows(harness, _enqueue(FIRST))
+    new = tmp_path / "next.jsonl"
+    if switch == "new_inode":
+        new.write_bytes(harness.transcript.read_bytes())
+        new.replace(harness.transcript)
+    else:
+        _switch(harness, new)
+    if switch == "before_enqueue":
+        await _rows(harness, _enqueue(FIRST))
+    assert not first.done()
+    await _rows(harness, _dequeue())
+    assert first.done() and first.result()
+    assert not session._pane_queue_operations
+    await _rows(harness, _user(FIRST))
+    _, second = await _send(harness, SECOND, "second")
+    assert _pastes(harness) == [FIRST, SECOND]
+    await _rows(harness, _enqueue(SECOND), _dequeue(), _user(SECOND))
+    assert second.result() and not session._pane_queue_operations
+
+
+async def test_old_file_cannot_claim_or_advance_new_binding(harness, tmp_path):
+    session = harness.session
+    _switch(harness, harness.transcript)
+    _, receipt = await _send(harness, FIRST, "first")
+    await _rows(harness, _enqueue(FIRST))
+    stat = harness.transcript.stat()
+    _switch(harness, tmp_path / "next.jsonl")
+    for row in (_enqueue(SECOND), _dequeue(), _user(FIRST)):
+        session._on_transcript_entry(
+            row, entry_offset=stat.st_size, source_identity=(stat.st_dev, stat.st_ino)
+        )
+    assert not receipt.done()
+    assert [e.content for e in session._pane_queue_operations] == [FIRST]
+    await _rows(harness, _dequeue())
+    assert receipt.result()
+
+
+@pytest.mark.parametrize("invalid", ["old", "other_session"])
+async def test_rejected_bound_dequeue_still_advances_queue(harness, tmp_path, invalid):
+    session = harness.session
+    _switch(harness, harness.transcript)
+    _, receipt = await _send(harness, FIRST, "first")
+    await _rows(harness, _enqueue(FIRST), _enqueue("other"))
+    _switch(harness, tmp_path / "next.jsonl")
+    old = datetime.fromtimestamp(harness.clock.now - 1, UTC).isoformat()
+    fields = {"timestamp": old} if invalid == "old" else {"sessionId": "foreign"}
+    await _rows(harness, dict(_dequeue(), **fields), dict(_user(FIRST), **fields))
+    assert not receipt.done()
+    assert [e.content for e in session._pane_queue_operations] == ["other"]
+    await _rows(harness, _dequeue())
+    assert not session._pane_queue_operations and not receipt.done()
+    await _rows(harness, _enqueue(FIRST), _dequeue())
+    assert receipt.result()
+
+
+@pytest.mark.parametrize("kind", ["queue", "user", "fold", "attachment"])
+async def test_bound_rows_use_time_across_files(harness, tmp_path, kind):
+    _switch(harness, harness.transcript)
+    await _rows(harness, _user("history" * 100))
+    _, receipt = await _send(harness, FIRST, "first")
+    _switch(harness, tmp_path / "new.jsonl")
+    for age in (-1, 1):
+        timestamp = datetime.fromtimestamp(harness.clock.now + age, UTC).isoformat()
+        entries = {
+            "queue": [_enqueue(FIRST), _dequeue(), _user(FIRST)],
+            "user": [_user(FIRST)],
+            "fold": [_user("before " + FIRST + " after")],
+            "attachment": _cc_21278_chain(_cc_21278_envelope(FIRST), False),
+        }[kind]
+        await _rows(harness, *(dict(row, timestamp=timestamp, sessionId="run") for row in entries))
+        assert receipt.done() == (age > 0)
+        if kind in ("user", "fold"):
+            assert bool(rows(harness.registry)[0]["user_message_observed_at"]) == (age > 0)
+    assert receipt.result()
+
+
+async def test_stalled_native_queue_preserves_both_receipts_in_order(harness):
+    _, first = await _send(harness, FIRST + "\n", "first")
+    await _rows(harness, _enqueue(FIRST))
+    harness.clock.now += 599
+    _, second = await _send(harness, SECOND, "second")
+    assert _pastes(harness) == [FIRST + "\n"]
+    harness.clock.now += 1
+    await _settle()
+    assert _pastes(harness) == [FIRST + "\n", SECOND]
+    await _rows(harness, _enqueue(SECOND))
+    assert not first.done() and not second.done()
+    await _rows(harness, _dequeue(), _user(FIRST))
+    assert first.result() and not second.done()
+    await _rows(harness, _dequeue(), _user(SECOND))
+    assert second.result() and not harness.session._pane_queue_operations
+    assert _pastes(harness) == [FIRST + "\n", SECOND]
+
+
+async def test_pending_paste_cannot_be_overtaken_before_recording(harness):
+    release = asyncio.Event()
+
+    async def paste(text, *, enter):
+        await release.wait()
+        return TmuxCommandResult(0, "", "")
+
+    harness.control.paste_text.side_effect = paste
+    try:
+        await _send(harness, FIRST, "first")
+        harness.clock.now += 600
+        await _send(harness, SECOND, "second")
+        first, second = harness.session._scheduler_pending_turns
+        assert first.pane_delivery_started and not first.pane_delivery_recorded
+        assert harness.session._scheduler_pane_busy(second)
+    finally:
+        release.set()
+        await _settle()
+
+
+async def test_stored_edge_blank_is_significant(harness):
+    _, receipt = await _send(harness, " " + FIRST, "first")
+    await _rows(harness, _user(FIRST))
+    assert not receipt.done()
+    await _rows(harness, _user(" " + FIRST))
     assert receipt.result()
