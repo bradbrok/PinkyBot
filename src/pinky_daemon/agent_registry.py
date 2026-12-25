@@ -6118,6 +6118,22 @@ except Exception as exc:
             self._db.commit()
             return result.rowcount == 1
 
+    def release_unsent_schedule_paste(
+        self, schedule_id: int, fired_at: float, *, session_id: str, pasted_at: float,
+    ) -> bool:
+        """Undo only the exact failed attempt, never a receipt or a later retry."""
+        with self._write_guard():
+            result = self._db.execute(
+                """UPDATE pending_schedule_wakes
+                   SET pasted_at=0, pasted_session_id='', pasted_prompt=''
+                   WHERE schedule_id=? AND fired_at=? AND pasted_session_id=?
+                     AND pasted_at=? AND pasted_at>0 AND accepted_at=0
+                     AND abandoned_at=0 AND parked_at=0 AND drain_parked_at=0""",
+                (schedule_id, fired_at, session_id, pasted_at),
+            )
+            self._db.commit()
+            return result.rowcount == 1
+
     def list_pending_schedule_wakes(
         self,
         agent_name: str | None = None,

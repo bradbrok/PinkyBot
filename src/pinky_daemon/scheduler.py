@@ -347,6 +347,7 @@ class ScheduleWakeReceipt:
         self._registry = registry
         self._trace_matched_by = "on_accept"
         self._trace_evidence = ""
+        self._paste_marker: tuple[str, float] | None = None
 
     def trace(self, edge: str, **fields) -> None:
         if edge == "accept_source":
@@ -363,9 +364,23 @@ class ScheduleWakeReceipt:
                            "schedule_id": self.schedule_id, "fired_at": self.fired_at}, error)
 
     def mark_pasted(self, session_id: str, prompt: str) -> bool:
-        return self._registry.mark_schedule_wake_pasted(
-            self.schedule_id, self.fired_at, pasted_at=time.time(), session_id=session_id,
+        pasted_at = time.time()
+        if not self._registry.mark_schedule_wake_pasted(
+            self.schedule_id, self.fired_at, pasted_at=pasted_at, session_id=session_id,
             pasted_prompt=prompt,
+        ):
+            return False
+        self._paste_marker = session_id, pasted_at
+        return True
+
+    def release_unsent_paste(self) -> bool:
+        """The transport proved this attempt never wrote to the pane."""
+        if self._paste_marker is None:
+            return False
+        session_id, pasted_at = self._paste_marker
+        self._paste_marker = None
+        return self._registry.release_unsent_schedule_paste(
+            self.schedule_id, self.fired_at, session_id=session_id, pasted_at=pasted_at,
         )
 
     def accept(self, *, track_turn: bool = False) -> bool:

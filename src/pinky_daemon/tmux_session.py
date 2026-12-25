@@ -755,6 +755,7 @@ class TmuxCommandResult:
     stdout: str
     stderr: str
     launch_env: tuple[CommandRunner, str, str] | None = field(default=None, repr=False, compare=False)
+    paste_not_sent: bool = field(default=False, compare=False)
 
     @property
     def ok(self) -> bool:
@@ -1260,7 +1261,7 @@ class _TmuxControl:
             stdin_data=text.encode("utf-8"),
         )
         if not set_result.ok:
-            return set_result
+            return replace(set_result, paste_not_sent=True)
 
         # ``-p`` enables bracketed paste mode (atomic, single block).
         # ``-d`` deletes the buffer after paste (saves memory on long
@@ -1274,6 +1275,13 @@ class _TmuxControl:
             exact_pane_target(self.session_name),
             "-p",
         )
+        # Only a definite target rejection proves no bytes reached the pane.
+        # Losing the connection or failing Enter after a paste is ambiguous.
+        if not paste_result.ok and (
+            _is_dead_runtime_stderr(paste_result.stderr)
+            or _TmuxControl._server_absence_is_reported(paste_result)
+        ):
+            return replace(paste_result, paste_not_sent=True)
         if not paste_result.ok or not enter:
             return paste_result
 
@@ -12642,6 +12650,20 @@ class TmuxSession(TransportReplacementMixin):
                     result = await self._tmux.paste_text(
                         turn.prompt, enter=True
                     )
+                    if not result.ok and callable(mark_pasted) and result.paste_not_sent:
+                        # Before the waiter or disconnect can see this failure,
+                        # restore replay eligibility for this attempt alone.
+                        release = getattr(owner, "release_unsent_paste", None)
+                        try:
+                            if callable(release) and release():
+                                turn.scheduler_marked_at = None
+                                turn.pane_delivery_started = False
+                                _log(f"tmux[{self.agent_name}]: SCHEDULER_UNSENT_PASTE_RELEASED")
+                        except Exception as exc:
+                            _log(
+                                f"tmux[{self.agent_name}]: SCHEDULER_PASTE_RELEASE_FAILED "
+                                f"error={type(exc).__name__}"
+                            )
             if not retry_scheduler_gate:
                 break
             await self._wait_for_scheduler_delivery_slot(turn)
