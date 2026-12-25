@@ -4,6 +4,10 @@ import math
 import os
 from collections.abc import Callable
 
+# One normal receipt window. A marked paste keeps its late receipt and
+# replay fence, but must not serialize unrelated work for the whole hour.
+PASTE_HOLD_SECONDS = 600.0
+
 
 def accept_in_turn(on_accept) -> tuple[bool, Callable[[], bool] | None]:
     """Return the exact fire's completion callback only for a tracked acceptance."""

@@ -32,7 +32,7 @@ from pinky_daemon.agent_registry import (
 )
 from pinky_daemon.cron_utils import _field_matches
 from pinky_daemon.schedule_fire_trace import trace_event
-from pinky_daemon.scheduler_delivery import scheduler_busy_delay
+from pinky_daemon.scheduler_delivery import PASTE_HOLD_SECONDS, scheduler_busy_delay
 from pinky_daemon.transport_state import SessionState
 from pinky_daemon.watchdog_log import log_watchdog_decision
 
@@ -116,7 +116,11 @@ _OUTBOX_REAPER_PAYLOAD_TRIM_AFTER_SEC = 48 * 60 * 60
 _OUTBOX_REAPER_FAILURE_BACKOFF_SEC = 60 * 60
 
 
-class _ReceiptAbandonedError(RuntimeError):
+class _ReceiptWaitEndedError(RuntimeError):
+    """The caller can release the delivery lock without retrying this fire."""
+
+
+class _ReceiptAbandonedError(_ReceiptWaitEndedError):
     """An unconfirmed wake exhausted its receipt-extension budget."""
 
 
@@ -1366,7 +1370,7 @@ class AgentScheduler:
                 )
                 if not confirmed:
                     failure_reason = "wake callback returned no positive receipt"
-            except _ReceiptAbandonedError:
+            except _ReceiptWaitEndedError:
                 return
             except asyncio.TimeoutError as exc:
                 failure_reason = str(exc) or (
@@ -1571,7 +1575,12 @@ class AgentScheduler:
                     if pasted_at > observed_paste:
                         receipt_wait_attempts = 0
                         observed_paste = pasted_at
-                    remaining = max(0.0, deadline - time.time())
+                    if pasted_at:
+                        deadline = min(deadline, pasted_at + PASTE_HOLD_SECONDS)
+                    now = time.time()
+                    remaining = max(0.0, deadline - now)
+                    attempts = self._receipt_extension_attempt_cap - receipt_wait_attempts
+                    attempt_deadline = now + attempts * self._schedule_delivery_timeout
                     receipt_wait_attempts += 1
                     confirmed = await asyncio.wait_for(
                         asyncio.shield(delivery),
@@ -1589,11 +1598,30 @@ class AgentScheduler:
                     deadline, pasted_at = self._receipt_deadline(schedule, fresh_started_at)
                     # Paste can occur while a pre-paste timer is running. Its
                     # new window must be observed before either timeout cap.
-                    if pasted_at > observed_paste and time.time() < deadline:
+                    now = time.time()
+                    hold_expired = pasted_at > 0 and now >= pasted_at + PASTE_HOLD_SECONDS
+                    if pasted_at > observed_paste and now < deadline:
                         observed_paste = pasted_at
                         receipt_wait_attempts = 0
-                        continue
-                    wall_clock_expired = time.time() >= deadline
+                        if not hold_expired:
+                            continue
+                        attempt_deadline = now + (
+                            self._receipt_extension_attempt_cap * self._schedule_delivery_timeout
+                        )
+                    if hold_expired and now < min(deadline, attempt_deadline):
+                        # The durable marker fences replay. Observe the original
+                        # receipt outside the lock until its existing alert limit.
+                        self._detach_receipt_wait(
+                            schedule, delivery, age=age,
+                            bound_reason=(
+                                "wall-clock cap" if deadline <= attempt_deadline else "attempt cap"
+                            ),
+                            wait_attempts=self._receipt_extension_attempt_cap,
+                            stale_drop_notices=stale_drop_notices,
+                            abandon_at=min(deadline, attempt_deadline),
+                        )
+                        raise _ReceiptWaitEndedError
+                    wall_clock_expired = now >= deadline
                     attempts_expired = (
                         receipt_wait_attempts
                         >= self._receipt_extension_attempt_cap
@@ -1658,7 +1686,7 @@ class AgentScheduler:
                             if self._wake_prompt_inflight(
                                 schedule, prompt=delivery_prompt
                             ):
-                                self._abandon_receipt_wait(
+                                self._detach_receipt_wait(
                                     schedule,
                                     delivery,
                                     age=age,
@@ -1704,7 +1732,7 @@ class AgentScheduler:
                             schedule, prompt=delivery_prompt
                         )
                         if inflight:
-                            self._abandon_receipt_wait(
+                            self._detach_receipt_wait(
                                 schedule,
                                 delivery,
                                 age=age,
@@ -1750,7 +1778,7 @@ class AgentScheduler:
                         if self._wake_prompt_inflight(
                             schedule, prompt=delivery_prompt
                         ):
-                            self._abandon_receipt_wait(
+                            self._detach_receipt_wait(
                                 schedule,
                                 delivery,
                                 age=age,
@@ -1835,7 +1863,7 @@ class AgentScheduler:
             await asyncio.gather(delivery, return_exceptions=True)
             raise
 
-    def _abandon_receipt_wait(
+    def _detach_receipt_wait(
         self,
         schedule,
         delivery: asyncio.Task,
@@ -1844,17 +1872,28 @@ class AgentScheduler:
         bound_reason: str,
         wait_attempts: int,
         stale_drop_notices: list[RecurringScheduleStaleDrop],
+        abandon_at: float | None = None,
     ) -> None:
         """Release the delivery lock while retaining late-receipt authority."""
-        schedule_id, fired_at, _ = self._mark_abandoned_receipt(
-            schedule,
-            age=age,
-            bound_reason=bound_reason,
-            wait_attempts=wait_attempts,
-        )
+        schedule_id = self._schedule_id(schedule)
+        fired_at = self._schedule_fired_at(schedule)
+
+        def abandon(age: float) -> None:
+            self._mark_abandoned_receipt(
+                schedule, age=age, bound_reason=bound_reason, wait_attempts=wait_attempts,
+            )
+
+        if abandon_at is None:
+            abandon(age)
 
         async def _observe_late_receipt() -> None:
             try:
+                expired = abandon_at is None
+                if abandon_at is not None:
+                    await asyncio.wait({delivery}, timeout=max(0.0, abandon_at - time.time()))
+                    if not delivery.done():
+                        abandon(self._receipt_age(schedule))
+                        expired = True
                 confirmed = await delivery
                 if not confirmed:
                     return
@@ -1867,18 +1906,21 @@ class AgentScheduler:
                     self._acknowledge_recurring_stale_drops(
                         schedule.agent_name, stale_drop_notices
                     )
-                self._log_late_abandoned_receipt(
-                    schedule, schedule_id=schedule_id, fired_at=fired_at
-                )
+                if expired:
+                    self._log_late_abandoned_receipt(
+                        schedule, schedule_id=schedule_id, fired_at=fired_at
+                    )
                 # The durable confirm above released this agent's parked
                 # debt at the authoritative edge; supply the in-process
                 # coalesced follow-up, same as every other acceptance path.
                 self._replay_released_debt(schedule.agent_name)
             except asyncio.CancelledError:
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
                 raise
             except Exception as exc:
                 _log(
-                    f"scheduler: abandoned receipt observer failed for "
+                    f"scheduler: detached receipt observer failed for "
                     f"schedule '{schedule.name}' (#{schedule_id}) for agent "
                     f"'{schedule.agent_name}': {type(exc).__name__}: {exc}"
                 )
@@ -3131,7 +3173,7 @@ class AgentScheduler:
                 )
             except asyncio.CancelledError:
                 raise
-            except _ReceiptAbandonedError:
+            except _ReceiptWaitEndedError:
                 break
             except Exception as exc:
                 _log(
