@@ -8,7 +8,7 @@ import pytest
 from pinky_daemon.scheduler import AgentScheduler
 from pinky_daemon.tmux_session import TmuxCommandResult
 from tests.test_schedule_fire_trace import rows as trace_rows
-from tests.test_scheduler_unreceipted_paste import FIRST, _pastes, _rows, _settle, _user
+from tests.test_scheduler_unreceipted_paste import FIRST, SECOND, _pastes, _rows, _settle, _user
 from tests.test_scheduler_unreceipted_paste import clock as clock
 from tests.test_scheduler_unreceipted_paste import harness as harness
 from tests.test_tmux_fold_remove_consumption import _cc_21278_chain, _cc_21278_envelope
@@ -60,52 +60,126 @@ def _pending(harness, stored):
     return pending
 
 
+def _wrapped(text):
+    return "\n\n" + _cc_21278_envelope(text) + "\n"
+
+
+# Plain and wrapped rows from client 2.1.358, with neutral text, a fixed
+# envelope id and shorter lines in the ten-line example. Index by the
+# actual paste so a change in formatting can select a different recording.
+_REPORT = "report\nstatus\nend"
+_LONG = "x" * 4000
+_LINES = "\n".join(f"item {i}" for i in range(10))
+_CLIENT_ROWS = {
+    "\n" + _REPORT + " ": _wrapped("\n" + _REPORT + " "),
+    _REPORT + " ": "report\nstatus\nend",
+    "\n" + _REPORT: _wrapped("\n" + _REPORT),
+    _REPORT: "report\nstatus\nend",
+    "a\nb\nc \n": _wrapped("a\nb\nc "),
+    "a\nb\nc ": "a\nb\nc",
+    "a\nb\nc": "a\nb\nc",
+    "\nrun task\n": "\nrun task",
+    "\nrun task": "\nrun task",
+    "run task": "run task",
+    "\n\nrun task  \n\n": _wrapped("\n\nrun task  \n"),
+    "\n\nrun task": "\n\nrun task",
+    "run task  ": "run task",
+    "\n" + _LONG + "\n": _wrapped("\n" + _LONG),
+    "\n" + _LONG: _wrapped("\n" + _LONG),
+    _LONG: _wrapped(_LONG),
+    _LINES + "\n": _wrapped(_LINES),
+    _LINES: _wrapped(_LINES),
+}
+
+
 @pytest.mark.parametrize(
-    "stored",
-    [FIRST, "\n" + FIRST, FIRST + "\n", "\n" + FIRST + "\n\n"],
+    "stored, expected",
+    [
+        pytest.param("\n" + _REPORT + " ", "\n" + _REPORT, id="triple"),
+        pytest.param(_REPORT + " ", _REPORT, id="double"),
+        pytest.param("\nrun task\n", "\nrun task", id="lf"),
+        pytest.param("\nrun task", "\nrun task", id="lead"),
+        pytest.param("\n\nrun task  \n\n", "\n\nrun task", id="both2"),
+        pytest.param("\n" + _LONG + "\n", "\n" + _LONG, id="longlf"),
+        pytest.param(_LINES + "\n", _LINES, id="oldissue"),
+        pytest.param("run task  ", "run task", id="short3"),
+    ],
+)
+async def test_recorded_user_row(harness, scheduler, stored, expected):
+    schedule = _schedule(harness, stored)
+    await scheduler._check_schedules(harness.clock.now)
+    await _settle()
+    (sent,) = _pastes(harness)
+    await _rows(harness, _user(_CLIENT_ROWS[sent]))
+    row = harness.registry.get_schedule_wake_by_fire(schedule.id, harness.clock.now)
+    assert row.accepted_at
+    assert row.pasted_prompt == sent == expected
+
+
+@pytest.mark.parametrize(
+    "prefix, suffix",
+    [("", ""), ("\n", ""), ("", "\n"), ("\n", "\n")],
     ids=["plain", "leading", "trailing", "both"],
 )
 @pytest.mark.parametrize(
-    "entries",
+    "shape, attachment_first",
     [
-        pytest.param([_user(FIRST)], id="user"),
-        pytest.param([_user("\n\n" + _cc_21278_envelope(FIRST) + "\n")], id="wrapped"),
-        pytest.param(_queue(FIRST), id="dequeue"),
-        pytest.param(_cc_21278_chain(FIRST, False), id="remove-first"),
-        pytest.param(_cc_21278_chain(FIRST, True), id="attachment-first"),
-        pytest.param(_cc_21278_chain(_cc_21278_envelope(FIRST), False), id="wrapped-remove-first"),
-        pytest.param(
-            _cc_21278_chain(_cc_21278_envelope(FIRST), True), id="wrapped-attachment-first"
-        ),
+        pytest.param("dequeue", False, id="dequeue"),
+        pytest.param("fold", False, id="remove-first"),
+        pytest.param("fold", True, id="attachment-first"),
+        pytest.param("wrapped-fold", False, id="wrapped-remove-first"),
+        pytest.param("wrapped-fold", True, id="wrapped-attachment-first"),
     ],
 )
-async def test_replayed_wake_matches_client_rows(harness, scheduler, stored, entries):
-    pending = _pending(harness, stored)
+async def test_replayed_wake_matches_client_rows(
+    harness, scheduler, prefix, suffix, shape, attachment_first
+):
+    body = _LINES if shape == "wrapped-fold" else FIRST
+    pending = _pending(harness, prefix + body + suffix)
     replay = asyncio.create_task(scheduler._replay_pending_for_agent("worker"))
     harness.tasks.append(replay)
     await _settle()
-    assert len(_pastes(harness)) == 1
+    # The client retains leading line feeds inside the envelope too.
+    content = _cc_21278_envelope(prefix + _LINES) if shape == "wrapped-fold" else prefix + FIRST
+    entries = _queue(content) if shape == "dequeue" else _cc_21278_chain(content, attachment_first)
     await _rows(harness, *entries)
     row = harness.registry.get_schedule_wake_by_fire(pending.schedule_id, pending.fired_at)
     assert row.accepted_at
+    assert _pastes(harness) == [prefix + body]
     await asyncio.wait_for(replay, timeout=5)
 
 
-async def test_user_row_during_paste(harness, scheduler):
-    schedule = _schedule(harness, FIRST + "\n")
+@pytest.mark.parametrize(
+    "stored", ["\nreport\nstatus\nend ", "a\nb\nc \n"], ids=["triple", "space-lf"]
+)
+@pytest.mark.parametrize("early", [True, False], ids=["before-return", "after-return"])
+async def test_client_receipt_releases_next_wake_in_same_minute(harness, scheduler, stored, early):
+    first = _schedule(harness, stored)
+    second = harness.registry.add_schedule("worker", "* * * * *", name="next", prompt=SECOND)
+    now = harness.clock.now
+    read = harness.registry.get_schedule_wake_by_fire
     accepted = []
 
+    async def record(text):
+        await _rows(harness, _user(_CLIENT_ROWS[text]))
+        accepted.append(bool(read(first.id, now).accepted_at))
+
     async def paste(text, *, enter):
-        await _rows(harness, _user(FIRST))
-        row = harness.registry.get_schedule_wake_by_fire(schedule.id, harness.clock.now)
-        accepted.append(bool(row.accepted_at))
+        if early and text != SECOND:
+            await record(text)
         return TmuxCommandResult(0, "", "")
 
     harness.control.paste_text.side_effect = paste
-    await scheduler._check_schedules(harness.clock.now)
+    await scheduler._check_schedules(now)
+    await _settle()
+    if not early:
+        await record(_pastes(harness)[0])
     await _settle()
     assert accepted == [True]
-    assert _pastes(harness) == [FIRST]
+    assert read(second.id, now).pasted_at
+    assert _pastes(harness)[1:] == [SECOND]
+    await _rows(harness, _user(SECOND))
+    assert read(second.id, now).accepted_at
 
 
 async def test_delayed_echo_of_dequeued_fire_cannot_confirm_next_fire(harness, scheduler):
@@ -113,7 +187,7 @@ async def test_delayed_echo_of_dequeued_fire_cannot_confirm_next_fire(harness, s
     read = harness.registry.get_schedule_wake_by_fire
     await scheduler._check_schedules(harness.clock.now)
     await _settle()
-    await _rows(harness, *_queue(_pastes(harness)[0]))
+    await _rows(harness, *_queue(FIRST))
     assert read(schedule.id, harness.clock.now).accepted_at
     await _settle()
 
@@ -131,18 +205,30 @@ async def test_delayed_echo_of_dequeued_fire_cannot_confirm_next_fire(harness, s
 
 
 @pytest.mark.parametrize(
-    "stored, sent", [("\n  run\n\nnow\t\n", "  run\n\nnow\t"), ("\n\n", "Scheduled wake: check")]
+    "stored, expected, recorded",
+    [
+        pytest.param("\n  run task  ", "\n  run task", "\n  run task", id="leading-blanks"),
+        pytest.param(
+            "line1\n\nline2\nline3\t\n",
+            "line1\n\nline2\nline3",
+            _wrapped("line1\n\nline2\nline3"),
+            id="interior",
+        ),
+        pytest.param(" \t\r\n", "Scheduled wake: check", "Scheduled wake: check", id="whitespace"),
+        pytest.param("\n\n", "Scheduled wake: check", "Scheduled wake: check", id="line-feeds"),
+    ],
 )
-async def test_only_delivery_text_changes(harness, scheduler, stored, sent):
+async def test_only_delivery_text_changes(harness, scheduler, stored, expected, recorded):
     schedule = _schedule(harness, stored)
     await scheduler._check_schedules(harness.clock.now)
     await _settle()
     pending = harness.registry.get_schedule_wake_by_fire(schedule.id, harness.clock.now)
     assert harness.registry.get_schedule(schedule.id).prompt == pending.prompt == stored
-    assert _pastes(harness) == [sent]
-    assert pending.pasted_prompt == sent
+    assert _pastes(harness) == [expected]
+    assert pending.pasted_prompt == expected
     assert scheduler._wake_prompt_inflight(pending)
-    await _rows(harness, _user(sent))
+    await _rows(harness, _user(recorded))
+    assert harness.registry.get_schedule_wake_by_fire(schedule.id, harness.clock.now).accepted_at
     (record,) = trace_rows(harness.registry)
     assert record["prompt_hash"] == hashlib.sha256(stored.encode()).hexdigest()[:12]
     assert record["user_message_observed_at"] > 0
