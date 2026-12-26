@@ -342,6 +342,8 @@ from pinky_outreach.telegram import TelegramError
 
 # Feature flag: shared MCP mode uses a single HTTP/SSE server instead of per-agent stdio
 SHARED_MCP_ENABLED = os.environ.get("PINKY_SHARED_MCP", "0") == "1"
+_SHARED_MCP_TRANSPORT_ENV = "PINKY_SHARED_MCP_TRANSPORT"
+_SHARED_MCP_HTTP_AGENTS_ENV = "PINKY_SHARED_MCP_HTTP_AGENTS"
 
 ABANDONED_PASTE_OWED_WINDOW_SECONDS = 24 * 60 * 60
 MAX_FILE_TRANSFER_BYTES = 50 * 1024 * 1024
@@ -1408,6 +1410,33 @@ def _shared_mcp_endpoints() -> set[tuple[str, int]]:
     )}
 
 
+@functools.lru_cache(maxsize=8)
+def _global_shared_mcp_transport(raw: str) -> str:
+    """Normalize the global choice; cached so a bad value is logged only once."""
+    value = raw.strip().lower() or "sse"
+    if value in ("sse", "http"):
+        return value
+    _log(f"api: unknown {_SHARED_MCP_TRANSPORT_ENV} value {raw!r}; using sse")
+    return "sse"
+
+
+def _shared_mcp_transport(agent_name: str, agent=None) -> str:
+    """Client transport for the shared MCP servers: ``sse`` (default) or ``http``.
+
+    The gateway always serves both. The exact-name list opts single agents in;
+    the global value leaves Codex and custom-provider agents on ``sse``.
+    """
+    http_agents = os.environ.get(_SHARED_MCP_HTTP_AGENTS_ENV, "").split(",")
+    if agent_name in {entry.strip() for entry in http_agents}:
+        return "http"
+    transport = _global_shared_mcp_transport(os.environ.get(_SHARED_MCP_TRANSPORT_ENV, ""))
+    if getattr(agent, "runtime", "") == "codex_cli" or any(
+        getattr(agent, field, "") for field in ("provider_url", "provider_key", "provider_ref")
+    ):
+        return "sse"
+    return transport
+
+
 def _read_managed_mcp_names(agent_name: str, work_dir: Path) -> set[str]:
     """Read prior ownership without claiming untracked configuration entries."""
     try:
@@ -1484,8 +1513,10 @@ def _write_mcp_json(
     - pinky-messaging: outbound messaging through the broker
     Plus any MCP servers from assigned skills.
 
-    When PINKY_SHARED_MCP=1, all three core servers use SSE transport pointing
-    at the shared MCP server. Memory uses a per-agent store pool for DB isolation.
+    When PINKY_SHARED_MCP=1, all three core servers point at the shared MCP
+    server, over SSE unless PINKY_SHARED_MCP_TRANSPORT=http or
+    PINKY_SHARED_MCP_HTTP_AGENTS selects streamable HTTP for the agent.
+    Memory uses a per-agent store pool for DB isolation.
     """
     tool_gates = _get_agent_tool_gates(agent_name, skill_store, agent_registry)
     work_dir = resolve_agent_path(agent_name, work_dir)
@@ -1501,6 +1532,7 @@ def _write_mcp_json(
     # containers can reach it (PINKY_SHARED_MCP_HOST, e.g. 0.0.0.0) — a deploy
     # concern; the daemon emits the right per-agent config regardless.
     is_container_agent = False
+    _a = None
     if agent_registry:
         try:
             _a = agent_registry.get(agent_name)
@@ -1539,6 +1571,17 @@ def _write_mcp_json(
             )
         return headers
 
+    def _shared_entry(base: str, path: str, headers: dict) -> dict:
+        transport = _shared_mcp_transport(agent_name, _a)
+        # The streamable HTTP app is mounted at /http and serves its own /mcp.
+        endpoint = "http/mcp" if transport == "http" else "sse"
+        return {
+            "type": transport,
+            "url": f"{base}/mcp/{path}/{endpoint}",
+            "headers": headers,
+            "alwaysLoad": True,
+        }
+
     if is_container_agent:
         if not SHARED_MCP_ENABLED:
             _log(
@@ -1553,36 +1596,17 @@ def _write_mcp_json(
             ("pinky-self", "self"),
             ("pinky-messaging", "messaging"),
         ):
-            mcp_config["mcpServers"][_name] = {
-                "type": "sse",
-                "url": f"{shared_base}/mcp/{_path}/sse",
-                "headers": agent_headers,
-                "alwaysLoad": True,
-            }
+            mcp_config["mcpServers"][_name] = _shared_entry(shared_base, _path, agent_headers)
     elif SHARED_MCP_ENABLED:
-        # Shared SSE mode: point at the shared HTTP server with agent identity header
+        # Shared mode: point at the shared HTTP server with agent identity header
         shared_base = f"http://{_mcp_connect_host()}:{SHARED_MCP_PORT}"
         agent_headers = _sse_headers()
 
-        # Memory: per-agent SQLite via shared SSE server (store pool)
-        mcp_config["mcpServers"]["pinky-memory"] = {
-            "type": "sse",
-            "url": f"{shared_base}/mcp/memory/sse",
-            "headers": agent_headers,
-            "alwaysLoad": True,
-        }
-        mcp_config["mcpServers"]["pinky-self"] = {
-            "type": "sse",
-            "url": f"{shared_base}/mcp/self/sse",
-            "headers": agent_headers,
-            "alwaysLoad": True,
-        }
-        mcp_config["mcpServers"]["pinky-messaging"] = {
-            "type": "sse",
-            "url": f"{shared_base}/mcp/messaging/sse",
-            "headers": agent_headers,
-            "alwaysLoad": True,
-        }
+        # Memory: per-agent SQLite via the shared server (store pool)
+        for _path in ("memory", "self", "messaging"):
+            mcp_config["mcpServers"][f"pinky-{_path}"] = _shared_entry(
+                shared_base, _path, agent_headers
+            )
     else:
         # Memory: per-agent SQLite long-term memory with vector search (stdio)
         data_dir = resolve_agent_path(agent_name, work_dir, "data")
