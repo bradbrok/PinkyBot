@@ -286,6 +286,8 @@ from pinky_daemon.shared_mcp import (
     get_gateway_epoch,
     get_probe_request,
     get_probe_status,
+    has_ready_session,
+    record_mcp_success,
     record_probe_request,
 )
 from pinky_daemon.skill_loader import discover_all_skills, register_discovered_skills
@@ -15814,6 +15816,20 @@ npm run build</pre>
             "probe_request": get_probe_request(agent_name),
         }
 
+    @contextlib.asynccontextmanager
+    async def _watchdog_mcp_reconnect(agent_name: str, ss):
+        """Have the open pane reconnect its MCP servers; yield whether that worked (#1354)."""
+        reconnect = getattr(ss, "reconnect_mcp", None)
+        if reconnect is None or ((hold := _storage_hold_for(agent_name)) and hold["held"]):
+            yield False
+            return
+        async with reconnect(lambda since: has_ready_session(agent_name, since)) as ok:
+            if ok:
+                # An idle agent calls no tool, so the next sweep would still see
+                # it unbound. The handshake is the same proof a heartbeat gives.
+                record_mcp_success(agent_name)
+            yield ok
+
     async def _watchdog_mcp_notice(agent_name: str, message: str) -> bool:
         """Use the normal daemon notice route without reading MCP credentials."""
         if (hold := _storage_hold_for(agent_name)) and hold["held"]:
@@ -15941,6 +15957,7 @@ npm run build</pre>
         agent_config_fn=_get_watchdog_config,
         mcp_bind_status_fn=_watchdog_mcp_bind_status,
         mcp_recover_fn=_watchdog_mcp_recover,
+        mcp_reconnect_fn=_watchdog_mcp_reconnect,
         mcp_notice_fn=_watchdog_mcp_notice,
         tmux_liveness_fn=_watchdog_tmux_liveness,
         login_wall_probe_fn=_watchdog_login_wall_probe,
