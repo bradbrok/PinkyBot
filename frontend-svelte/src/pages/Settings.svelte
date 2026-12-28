@@ -1435,7 +1435,7 @@
                         </select>
                     </div>
                     <div class="form-row">
-                        <span class="form-label">{$_('settings.skill_load_cap_label')}</span>
+                        <span class="form-label" style="text-transform:none">{$_('settings.skill_load_cap_label')}</span>
                         <input type="number" class="form-input" bind:value={editSkillLoadCap} min="0" max="200000" style="max-width:140px">
                     </div>
                 </div>

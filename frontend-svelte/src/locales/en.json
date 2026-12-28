@@ -832,7 +832,7 @@
     "clock_aligned_yes": "Yes (wake at :00, :30, etc.)",
     "clock_aligned_no": "No (interval from last activity)",
     "auto_sleep_label": "Auto Sleep (hours idle)",
-    "skill_load_cap_label": "Skill load cap (characters, 0 = whole skill)",
+    "skill_load_cap_label": "Skill load cap (0 = whole skill). Unmarked skills fill to the character cap. Marked skills show only the contents, intro, first section and [always] sections.",
     "wake_settings_desc": "Clock-aligned wakes fire at wall-clock boundaries (e.g., 1:00, 1:30, 2:00 for 30m). Auto-sleep puts the agent to sleep after the specified idle period. Cron schedules still wake agents during sleep.",
     "save_wake_settings": "Save",
     "primary_user": "Primary User",

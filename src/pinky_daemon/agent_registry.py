@@ -665,8 +665,7 @@ class Agent:
     wake_interval: int = 0  # Seconds between wake checks (0 = disabled, 1800 = 30m, 3600 = 1h)
     clock_aligned: bool = True  # Align wakes to wall clock (:00, :30 for 30m; :00 for 1h)
     auto_sleep_hours: int = 0  # Auto-sleep after N hours inactive (0 = disabled)
-    # load_skill cap in characters: 0 = whole skill; 2000..200000 = a longer skill
-    # loads as its contents list, first part and [always] sections.
+    # 0 loads the whole skill. A positive cap limits unmarked skills and enables [always].
     skill_load_cap: int = 0
     plain_text_fallback: bool = False  # Auto-send assistant text when no outreach tool was used
     voice_config: dict = field(default_factory=dict)  # Per-agent voice settings (JSON blob)
@@ -5223,8 +5222,10 @@ except Exception as exc:
                     names = [e["name"] for e in catalog]
                     if effective_skill_load_cap(getattr(agent, "skill_load_cap", 0)):
                         load_hint = (
-                            "`load_skill(\"name\")` for instructions (a long skill comes back "
-                            "as a contents list plus its first part; ask for more with section=)."
+                            '`load_skill("name")` for instructions. Marked skills show the contents, '
+                            "intro, first section and [always] sections only. Unmarked skills load "
+                            "whole up to the cap, then show the contents and opening sections. "
+                            "Use section= for more."
                         )
                     else:
                         load_hint = "`load_skill(\"name\")` for full instructions."

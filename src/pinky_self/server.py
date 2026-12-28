@@ -1883,10 +1883,11 @@ def create_server(
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), meta=LOAD_SKILL_RESULT_META)
     def load_skill(skill_name: str, section: str = "") -> str:
         (
-            "Load a skill's instructions. Usually returns the whole skill. If your agent has a "
-            "skill load cap and the skill is longer, you get its contents list, the first part "
-            "and every section marked [always]; pass section=\"<number or heading>\" for another "
-            "part, or section=\"all\" for everything."
+            "Load a skill's instructions. With a cap, skills with [always] headings show the contents, "
+            "intro, first section and marked sections only. Unmarked skills load whole up to the cap, "
+            "then show the contents and as many opening sections as fit. "
+            'Use section="<number or heading>" for one section or section="all" for everything. '
+            "Capped and explicit section loads show the first 12 SHA-256 digits of the full text."
         )
         result = _api("GET", f"/skills/{skill_name}")
         if "error" in result:

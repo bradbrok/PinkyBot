@@ -14,7 +14,14 @@ from pinky_daemon.skill_sections import (
     split_sections,
     validate_skill_load_cap,
 )
-from tests.skill_sections_support import FIXTURES, LONG, assert_partial, today_output
+from tests.skill_sections_support import (
+    FIXTURES,
+    LONG,
+    assert_partial,
+    stamp,
+    stamped_output,
+    today_output,
+)
 
 INTRO = "Intro.\n"
 
@@ -30,11 +37,12 @@ def headings(text: str) -> list[str]:
     return [s.heading for s in split_sections(text)[1:]]
 
 
-def notice(name, served, total, cap, not_shown, extra=""):
+def notice(name, served, text, cap, not_shown, extra=""):
+    reason = f"cap {cap}" if cap else "marked sections"
     return (
-        f"[Partial load: {served} of {total} characters (cap {cap}). "
+        f"[Partial load: {served} of {len(text)} characters ({reason}). "
         f"Not shown: sections {not_shown}. Read one with load_skill(\"{name}\", "
-        f"section=\"<number or heading>\"), or section=\"all\" for the full text.{extra}]"
+        f"section=\"<number or heading>\"), or section=\"all\" for the full text.{extra}]{stamp(text)}"
     )
 
 
@@ -135,14 +143,14 @@ def test_partial_exact_format():
     assert len(text) == 4007
     expected = (
         "# Skill: demo\nDemo description\n\n"
-        + notice("demo", 3007, 4007, 2010, "3")
+        + notice("demo", 2007, text, None, "2-3")
         + "\n\nContents:\n"
         "0. (intro) - 7 characters - shown\n"
         "1. One - 1000 characters - shown\n"
-        "2. Two - 1000 characters - shown\n"
+        "2. Two - 1000 characters\n"
         "3. Three - 1000 characters\n"
         "4. Four [always] - 1000 characters - shown\n\n"
-        + INTRO + s1 + s2 + "[Not shown: sections 3]\n" + s4
+        + INTRO + s1 + "[Not shown: sections 2-3]\n" + s4
     )
     out = render_default("demo", "Demo description", text, 2010)
     assert out == expected
@@ -161,7 +169,7 @@ def test_contiguous_fill_up_to_the_cap():
     s = [sec(f"S{k}", 1000) for k in range(1, 5)]
     text = INTRO + "".join(s)
     out = render_default("demo", "", text, 3010)
-    assert notice("demo", 3007, 4007, 3010, "4") in out
+    assert notice("demo", 3007, text, 3010, "4") in out
     assert out.endswith(INTRO + s[0] + s[1] + s[2] + "[Not shown: sections 4]\n")
     assert_partial(out, "demo", "", text)
 
@@ -172,7 +180,7 @@ def test_fill_stops_at_first_section_that_does_not_fit():
     out = render_default("demo", "", text, 2000)
     # Section 3 alone would fit, but the first part stays contiguous.
     assert s3 not in out
-    assert notice("demo", 1007, 4507, 2000, "2-3") in out
+    assert notice("demo", 1007, text, 2000, "2-3") in out
     assert out.endswith(INTRO + s1 + "[Not shown: sections 2-3]\n")
     assert_partial(out, "demo", "", text)
 
@@ -183,7 +191,7 @@ def test_section_one_over_the_cap_is_shown_whole():
     out = render_default("demo", "", text, 2000)
     assert s1 in out
     assert notice(
-        "demo", 5007, 6007, 2000, "2",
+        "demo", 5007, text, 2000, "2",
         " Section 1 is longer than the cap and is shown whole.",
     ) in out
     assert out.endswith(INTRO + s1 + "[Not shown: sections 2]\n")
@@ -197,33 +205,32 @@ def test_always_section_at_the_end_is_served_with_gap_lines():
     out = render_default("demo", "", text, 2010)
     assert rules in out
     assert out.endswith(
-        INTRO + s[0] + s[1] + "[Not shown: sections 3-4]\n" + rules
+        INTRO + s[0] + "[Not shown: sections 2-4]\n" + rules
     )
     assert "5. Rules [always] - 1000 characters - shown" in out
     assert_partial(out, "demo", "", text)
 
 
-def test_always_sections_do_not_use_up_the_cap():
-    s1, rules = sec("One", 1000), sec("Rules [always]", 1500)
-    s3, s4 = sec("Three", 1000), sec("Four", 1000)
-    text = INTRO + s1 + rules + s3 + s4
-    out = render_default("demo", "", text, 2200)
-    # 7 + 1000 + 1000 = 2007 <= 2200 once the always section is not counted.
-    assert out.endswith(INTRO + s1 + rules + s3 + "[Not shown: sections 4]\n")
-    assert notice("demo", 3507, 4507, 2200, "4") in out
+def test_marked_sections_never_fill_even_below_the_cap():
+    first = sec("One", 500)
+    before, middle, last = [sec(f"Keep {i} [always]", 500) for i in range(3)]
+    text = INTRO + first + before + sec("Two", 800) + middle + sec("Three", 800) + last
+    out = render_default("demo", "", text, 200_000)
+    assert out.endswith(
+        INTRO + first + before + "[Not shown: sections 3]\n"
+        + middle + "[Not shown: sections 5]\n" + last
+    )
     assert_partial(out, "demo", "", text)
+    for cap in (2000, len(text) - 1, len(text), len(text) + 1):
+        assert render_default("demo", "", text, cap) == out
 
 
-def test_always_section_one_does_not_use_up_the_cap():
+def test_only_section_one_is_marked():
     rules, s2, s3 = sec("Rules [always]", 5000), sec("Two", 1900), sec("Three", 1000)
     text = INTRO + rules + s2 + s3
     out = render_default("demo", "", text, 2000)
-    # 7 + 1900 = 1907 <= 2000 once the always section 1 is not counted.
-    assert out.endswith(INTRO + rules + s2 + "[Not shown: sections 3]\n")
-    assert notice(
-        "demo", 6907, 7907, 2000, "3",
-        " Section 1 is longer than the cap and is shown whole.",
-    ) in out
+    assert out.endswith(INTRO + rules + "[Not shown: sections 2-3]\n")
+    assert out == render_default("demo", "", text, 200_000)
     assert_partial(out, "demo", "", text)
 
 
@@ -232,7 +239,7 @@ def test_several_gaps_and_ranges():
     s[3] = sec("S4 [always]", 1000)
     text = INTRO + "".join(s)
     out = render_default("demo", "", text, 2000)
-    assert notice("demo", 2007, 7007, 2000, "2-3, 5-7") in out
+    assert notice("demo", 2007, text, None, "2-3, 5-7") in out
     assert out.endswith(
         INTRO + s[0] + "[Not shown: sections 2-3]\n" + s[3] + "[Not shown: sections 5-7]\n"
     )
@@ -258,39 +265,45 @@ def test_cap_zero_or_below_is_todays_output(cap):
     assert render_default("demo", "desc", LONG, cap) == today_output("demo", "desc", LONG)
 
 
-def test_total_within_cap_is_todays_output():
+def test_total_within_cap_is_stamped_whole():
     text = INTRO + sec("One", 1000) + sec("Two", 1000)
-    assert render_default("demo", "d", text, len(text)) == today_output("demo", "d", text)
-    # One character over the cap is a partial load (shorter than the whole skill).
-    assert_partial(render_default("demo", "d", text, len(text) - 1), "demo", "d", text)
+    for cap in (len(text), len(text) + 1):
+        assert render_default("demo", "d", text, cap) == stamped_output("demo", "d", text)
+    cap = len(text) - 1
+    out = render_default("demo", "d", text, cap)
+    assert notice("demo", 1007, text, cap, "2") in out
+    assert out.endswith(INTRO + sec("One", 1000) + "[Not shown: sections 2]\n")
+    assert_partial(out, "demo", "d", text)
 
 
 @pytest.mark.parametrize(
     "text",
-    ["x" * 5000, "# Only\n" + "x" * 5000, "Intro\n" + "x" * 5000 + "\n## Only\nmore\n",
+    ["# Only [always]\n" + "x" * 5000, "x" * 5000, "# Only\n" + "x" * 5000,
+     "Intro\n" + "x" * 5000 + "\n## Only\nmore\n",
      "# A\n```\n## inside\n```\n" + "x" * 5000],
 )
-def test_fewer_than_two_headings_is_todays_output(text):
-    assert render_default("demo", "d", text, 100) == today_output("demo", "d", text)
+def test_fewer_than_two_headings_is_stamped_whole(text):
+    assert render_default("demo", "d", text, 100) == stamped_output("demo", "d", text)
 
 
-def test_served_set_of_every_section_is_todays_output():
-    text = INTRO + sec("One", 100) + sec("Rules [always]", 300)
-    assert render_default("demo", "d", text, 200) == today_output("demo", "d", text)
+def test_served_set_of_every_section_is_stamped_whole():
+    for first in ("One", "One [always]"):
+        text = INTRO + sec(first, 100) + sec("Rules [always]", 300)
+        assert render_default("demo", "d", text, 200) == stamped_output("demo", "d", text)
 
 
-def test_just_over_the_cap_with_a_small_hidden_part_is_todays_output():
+def test_just_over_the_cap_with_a_small_hidden_part_is_stamped_whole():
     # 7 + 10000 + 9900 = 19907 fits the cap; only the 200-character tail would
     # be hidden, which is less than the notice and contents list would add.
     text = INTRO + sec("Main", 10_000) + sec("More", 9_900) + sec("Tail", 200)
     assert len(text) == 20_107
-    assert render_default("demo", "d", text, 20_000) == today_output("demo", "d", text)
+    assert render_default("demo", "d", text, 20_000) == stamped_output("demo", "d", text)
     # With a larger hidden tail the partial load is shorter, so it is used.
     text = INTRO + sec("Main", 10_000) + sec("More", 9_900) + sec("Tail", 2_000)
     assert_partial(render_default("demo", "d", text, 20_000), "demo", "d", text)
 
 
-def test_partial_as_long_as_the_whole_skill_is_todays_output():
+def test_partial_as_long_as_the_whole_skill_is_stamped_whole():
     s1 = sec("One", 2000)
 
     def skill(hidden):
@@ -298,7 +311,7 @@ def test_partial_as_long_as_the_whole_skill_is_todays_output():
         text = INTRO + s1 + sec("Two", hidden)
         partial = (
             "# Skill: demo\n\n"
-            + notice("demo", 2007, len(text), 2050, "2")
+            + notice("demo", 2007, text, 2050, "2")
             + "\n\nContents:\n"
             "0. (intro) - 7 characters - shown\n"
             "1. One - 2000 characters - shown\n"
@@ -311,12 +324,12 @@ def test_partial_as_long_as_the_whole_skill_is_todays_output():
     # exactly one size makes it as long as the whole skill.
     equal = [
         hidden for hidden in range(100, 1000)
-        if len(skill(hidden)[1]) == len(today_output("demo", "", skill(hidden)[0]))
+        if len(skill(hidden)[1]) == len(stamped_output("demo", "", skill(hidden)[0]))
     ]
     assert len(equal) == 1 and 100 < equal[0] < 999
     for hidden in (equal[0] - 1, equal[0]):  # Longer than, then as long as the whole skill.
         text, _ = skill(hidden)
-        assert render_default("demo", "", text, 2050) == today_output("demo", "", text)
+        assert render_default("demo", "", text, 2050) == stamped_output("demo", "", text)
     text, partial = skill(equal[0] + 1)  # One character shorter: the partial load.
     assert render_default("demo", "", text, 2050) == partial
     assert_partial(partial, "demo", "", text)
@@ -338,11 +351,12 @@ def _generated_skills():
         yield name, description, directive
 
 
-def test_default_load_is_todays_output_or_shorter():
+def test_default_load_is_stamped_whole_or_shorter():
     partial = 0
     longer = []
     for name, description, directive in _generated_skills():
-        whole = today_output(name, description, directive)
+        assert render_default(name, description, directive, 0) == today_output(name, description, directive)
+        whole = stamped_output(name, description, directive)
         for cap in (1, 100, 300, 1000, 2000, 5000, 20_000, len(directive) - 1):
             out = render_default(name, description, directive, cap)
             if out == whole:
@@ -353,6 +367,29 @@ def test_default_load_is_todays_output_or_shorter():
                 longer.append((name, len(directive), cap, len(out) - len(whole)))
     assert not longer, f"{len(longer)} loads longer than the whole skill, e.g. {longer[:3]}"
     assert partial  # The grid also has real partial loads.
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_fenced_marker_does_not_disable_fill(fence):
+    first = f"# Start\n{fence}\n## Example [always]\n{fence}\n"
+    second = sec("Middle", 800)
+    text = first + second + sec("Tail", 3000)
+    assert render_default("demo", "", text, 2000).endswith(
+        first + second + "[Not shown: sections 3]\n"
+    )
+    assert render_default("demo", "", text, len(text)) == stamped_output("demo", "", text)
+
+
+def test_digest_covers_the_original_directive_including_hidden_text():
+    text = "Intro ✅\r\n# Start [always]\r\n" + sec("Hidden", 3000)
+    edited = text.replace("x", "y", 1)
+    out = render_default("demo", "description", text, 2000)
+    assert_partial(out, "demo", "description", text)
+    for section in ("0", "1", "Hidden", "all"):
+        first = render_section("other", "", text, section).splitlines()[0]
+        assert first.endswith(stamp(text))
+    assert stamp(edited) != stamp(text)
+    assert render_default("demo", "description", edited, 2000) == out.replace(stamp(text), stamp(edited))
 
 
 def test_full_text_is_todays_output():
@@ -376,10 +413,10 @@ CONTENTS = (
 
 def test_section_by_number():
     assert render_section("demo", "d", DOC, "2") == (
-        "# Skill: demo - section 2 of 3: Usage\n\n" + S2
+        f"# Skill: demo - section 2 of 3: Usage{stamp(DOC)}\n\n" + S2
     )
     assert render_section("demo", "d", DOC, "0") == (
-        "# Skill: demo - section 0 of 3: (intro)\n\n" + INTRO
+        f"# Skill: demo - section 0 of 3: (intro){stamp(DOC)}\n\n" + INTRO
     )
 
 
@@ -390,27 +427,27 @@ def test_section_by_heading():
 
 def test_section_by_heading_with_always_marker():
     assert render_section("demo", "d", DOC, "Rules [always]") == (
-        "# Skill: demo - section 3 of 3: Rules [always]\n\n" + S3
+        f"# Skill: demo - section 3 of 3: Rules [always]{stamp(DOC)}\n\n" + S3
     )
     assert render_section("demo", "d", DOC, "Rules").startswith("Section 'Rules' not found")
 
 
 def test_heading_match_is_case_sensitive():
     assert render_section("demo", "d", DOC, "usage") == (
-        "Section 'usage' not found in 'demo'.\n\n" + CONTENTS
+        f"Section 'usage' not found in 'demo'.{stamp(DOC)}\n\n" + CONTENTS
     )
 
 
 def test_not_found_lists_contents():
     assert render_section("demo", "d", DOC, "Nope") == (
-        "Section 'Nope' not found in 'demo'.\n\n" + CONTENTS
+        f"Section 'Nope' not found in 'demo'.{stamp(DOC)}\n\n" + CONTENTS
     )
 
 
 @pytest.mark.parametrize("arg", ["4", "99", "00004", "9" * 5000])
 def test_number_out_of_range_is_not_found(arg):
     assert render_section("demo", "d", DOC, arg) == (
-        f"Section '{arg}' not found in 'demo'.\n\n" + CONTENTS
+        f"Section '{arg}' not found in 'demo'.{stamp(DOC)}\n\n" + CONTENTS
     )
 
 
@@ -422,22 +459,22 @@ def test_section_zero_only_when_listed():
 def test_duplicate_heading_is_refused():
     text = INTRO + sec("Notes", 100) + sec("Other", 100) + sec("Notes", 100)
     assert render_section("demo", "d", text, "Notes") == (
-        "Heading 'Notes' appears 2 times in 'demo'; use its number: 1, 3."
+        f"Heading 'Notes' appears 2 times in 'demo'; use its number: 1, 3.{stamp(text)}"
     )
     assert render_section("demo", "d", text, "3").startswith(
-        "# Skill: demo - section 3 of 3: Notes\n\n"
+        f"# Skill: demo - section 3 of 3: Notes{stamp(text)}\n\n"
     )
 
 
 @pytest.mark.parametrize("arg", ["all", " all "])
-def test_section_all_is_todays_output(arg):
-    assert render_section("demo", "d", LONG, arg) == today_output("demo", "d", LONG)
+def test_section_all_is_stamped_whole(arg):
+    assert render_section("demo", "d", LONG, arg) == stamped_output("demo", "d", LONG)
 
 
 def test_section_text_is_whole_whatever_its_size():
     big = sec("Huge", 50_000)
     text = INTRO + sec("One", 100) + big
-    assert render_section("demo", "", text, "2") == "# Skill: demo - section 2 of 2: Huge\n\n" + big
+    assert render_section("demo", "", text, "2") == f"# Skill: demo - section 2 of 2: Huge{stamp(text)}\n\n" + big
 
 
 # ── Cap values ─────────────────────────────────────────────────────────────

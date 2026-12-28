@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from pinky_daemon import api
 from pinky_self.server import create_server
 from tests.isolated_policy_support import daemon as daemon
-from tests.skill_sections_support import LONG, assert_partial, today_output
+from tests.skill_sections_support import LONG, assert_partial, stamped_output
 
 pytestmark = pytest.mark.real_auth
 
@@ -75,7 +75,7 @@ def test_isolated_agent_capped_load_skill_works_without_a_read_line(
     assert calls == [("GET", "/skills/long-fixture"), ("GET", "/agents/tenant")]
     assert out.startswith("# Skill: long-fixture\nLong fixture\n\n[Partial load: ")
     assert_partial(out, "long-fixture", "Long fixture", LONG)
-    assert "(cap 2000)" in out
+    assert "(marked sections)" in out
     assert "\n## Rules [always]\n" in out
     assert "\n## Setup\n" not in out
     # An unassigned skill read produces the scoped read diagnostic; the
@@ -86,7 +86,7 @@ def test_isolated_agent_capped_load_skill_works_without_a_read_line(
     assert not [line for line in logs if line.startswith("isolation:") and "/agents/" in line]
 
 
-def test_isolated_agent_section_all_is_todays_output(daemon, monkeypatch, logs):
+def test_isolated_agent_section_all_includes_digest(daemon, monkeypatch, logs):
     d = daemon("enforce")
     d.skills.register("long-fixture", description="Long fixture", directive=LONG)
     d.agents.update("tenant", skill_load_cap=2000)
@@ -94,4 +94,4 @@ def test_isolated_agent_section_all_is_todays_output(daemon, monkeypatch, logs):
     out, calls = _load_skill_through_daemon(d, monkeypatch, section="all")
 
     assert calls == [("GET", "/skills/long-fixture")]
-    assert out == today_output("long-fixture", "Long fixture", LONG)
+    assert out == stamped_output("long-fixture", "Long fixture", LONG)

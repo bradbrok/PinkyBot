@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 
 def filler(label: str, size: int) -> str:
     """Return about ``size`` characters of plain lines (no headings, no fences)."""
@@ -17,12 +19,21 @@ def today_output(name: str, description, directive) -> str:
     return f"{header}\n\n{directive}"
 
 
+def stamp(directive: str) -> str:
+    return f" [sha256: {hashlib.sha256(directive.encode('utf-8')).hexdigest()[:12]}]"
+
+
+def stamped_output(name, description, directive):
+    return today_output(name + stamp(directive), description, directive)
+
+
 def assert_partial(out: str, name: str, description, directive) -> None:
-    """``out`` is a partial load, and strictly shorter than today's output."""
+    """``out`` is a partial load, and strictly shorter than the stamped whole load."""
     whole = today_output(name, description, directive)
     header = whole[: len(whole) - len(directive)]
     assert out.startswith(f"{header}[Partial load: ")
-    assert len(out) < len(whole), (len(out), len(whole))
+    assert out[len(header):].splitlines()[0].endswith(stamp(directive))
+    assert len(out) < len(stamped_output(name, description, directive))
 
 
 # Over 20000 characters, several headings, a fence with heading-like lines,
