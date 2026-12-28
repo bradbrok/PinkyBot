@@ -288,6 +288,7 @@ from pinky_daemon.shared_mcp import (
     get_probe_status,
     record_probe_request,
 )
+from pinky_daemon.skill_list_notice import skill_list_notice
 from pinky_daemon.skill_loader import discover_all_skills, register_discovered_skills
 from pinky_daemon.skill_store import SkillStore
 from pinky_daemon.skill_tool_policy import ToolPatternValidationError, parse_tool_pattern
@@ -4502,6 +4503,12 @@ def create_api(
                             manifest_path.unlink(missing_ok=True)
             except Exception as e:
                 _log(f"wake_context: failed to read restart manifest for {agent_name}: {e}")
+
+        # Only the delivered wake compares skills. Preparation and restart
+        # previews must neither read the prompt file nor cache a stale notice.
+        if commit and agent:
+            if skill_notice := skill_list_notice(agent, skills):
+                wake_ctx = f"{wake_ctx}\n\n{skill_notice}" if wake_ctx else skill_notice
 
         # ── MCP bind-probe directive (#663 phase-2) ──────────────────
         # For Codex and agents enrolled in MCP-orphan auto-recovery (per-agent
