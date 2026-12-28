@@ -213,7 +213,7 @@ def test_assigned_capped_skill_load_has_no_read_diagnostic(
 
     assert calls == [("GET", "/skills/long-fixture"), ("GET", "/agents/tenant")]
     assert_partial(result, "long-fixture", "Long fixture", LONG)
-    assert "(cap 2000)" in result
+    assert "(marked sections)" in result
     assert "\n## Rules [always]\n" in result
     assert "\n## Setup\n" not in result
     assert not [line for line in logs if line.startswith("isolation: WOULD DENY READ ")]

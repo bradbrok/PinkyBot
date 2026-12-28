@@ -17,18 +17,25 @@ from pinky_daemon.agent_registry import AgentRegistry
 from pinky_self.server import create_server
 from tests.skill_sections_support import (
     ALWAYS_LAST,
+    FENCED_SAFETY,
     FIXTURES,
+    INLINE_CODE,
     LONG,
+    SAFETY,
+    assert_fences_load,
     assert_partial,
+    stamp,
+    stamped_output,
     today_output,
 )
 
 AGENT = "cap-tester"
 TOOL_DESCRIPTION = (
-    "Load a skill's instructions. Usually returns the whole skill. If your agent has a skill "
-    "load cap and the skill is longer, you get its contents list, the first part and every "
-    "section marked [always]; pass section=\"<number or heading>\" for another part, or "
-    "section=\"all\" for everything."
+    "Load a skill's instructions. With a cap, skills with [always] headings show the contents, "
+    "intro, first section and marked sections only. Unmarked skills load whole up to the cap, "
+    "then show the contents and as many opening sections as fit. "
+    'Use section="<number or heading>" for one section or section="all" for everything. '
+    "Capped and explicit section loads show the first 12 SHA-256 digits of the full text."
 )
 
 
@@ -88,10 +95,10 @@ def test_cap_zero_is_byte_identical_to_today(name, kwargs):
 
 @pytest.mark.parametrize("cap", [0, 2000, 20000])
 @pytest.mark.parametrize("name", sorted(FIXTURES))
-def test_section_all_is_byte_identical_at_any_cap(name, cap):
+def test_section_all_includes_digest_at_any_cap(name, cap):
     description, directive = FIXTURES[name]
     out, _ = _run(name, description, directive, {"skill_load_cap": cap}, section="all")
-    assert out == today_output(name, description, directive)
+    assert out == stamped_output(name, description, directive)
 
 
 def test_not_found_and_empty_texts_unchanged():
@@ -117,6 +124,34 @@ def test_tool_description_and_parameters():
 # ── Tool: capped output ────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("cap", [2000, 20_000, 200_000])
+def test_unmarked_skill_uses_agent_cap(cap):
+    description, text = FIXTURES["fences"]
+    out, _ = _run("fences", description, text, {"skill_load_cap": cap})
+    assert_fences_load(out, "fences", cap)
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+def test_inline_code_keeps_safety_visible_and_selectable(cap):
+    agent = {"skill_load_cap": cap}
+    out, _ = _run("demo", "", INLINE_CODE, agent)
+    assert_partial(out, "demo", "", INLINE_CODE)
+    assert "3. Safety [always] - " in out
+    assert out.endswith("[Not shown: sections 2]\n" + SAFETY)
+    section, _ = _run("demo", "", INLINE_CODE, agent, section="Safety [always]")
+    assert section == (
+        f"# Skill: demo - section 3 of 3: Safety [always]{stamp(INLINE_CODE)}\n\n" + SAFETY
+    )
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+@pytest.mark.parametrize("case", FENCED_SAFETY)
+def test_missed_marked_heading_loads_whole(cap, case):
+    text = FENCED_SAFETY[case]
+    out, _ = _run("demo", "", text, {"skill_load_cap": cap})
+    assert out == stamped_output("demo", "", text)
+
+
 def test_cap_set_returns_contents_and_first_part():
     from pinky_daemon.skill_sections import render_default
 
@@ -126,6 +161,7 @@ def test_cap_set_returns_contents_and_first_part():
     assert_partial(out, "long", "A long skill", LONG)
     assert "5. Reference - " in out
     assert "\n## Rules [always]\n" in out
+    assert "\n## Setup\n" not in out
     assert "\n## Reference\n" not in out
     assert calls == [("GET", "/skills/long"), ("GET", f"/agents/{AGENT}")]
 
@@ -136,9 +172,8 @@ def test_cap_set_serves_always_sections_beyond_the_first_part():
     out, _ = _run("always-last", "", ALWAYS_LAST, {"skill_load_cap": 2000})
     assert out.startswith(
         f"# Skill: always-last\n\n[Partial load: {len(first) + len(always)} of "
-        f"{len(ALWAYS_LAST)} characters (cap 2000). Not shown: sections 2-3. "
+        f"{len(ALWAYS_LAST)} characters (marked sections). Not shown: sections 2-3. "
     )
-    assert "Section 1 is longer than the cap and is shown whole.]" in out
     assert out.endswith("\n\n" + first + "[Not shown: sections 2-3]\n" + always)
     assert_partial(out, "always-last", "", ALWAYS_LAST)
 
@@ -206,9 +241,9 @@ def test_cap_is_read_only_for_the_default_load(section):
 @pytest.mark.parametrize("cap", [0, 2000])
 def test_section_argument_works_at_any_cap(cap):
     out, _ = _run("long", "A long skill", LONG, {"skill_load_cap": cap}, section="Setup")
-    assert out.startswith("# Skill: long - section 2 of 5: Setup\n\n## Setup\n")
+    assert out.startswith(f"# Skill: long - section 2 of 5: Setup{stamp(LONG)}\n\n## Setup\n")
     out, _ = _run("long", "A long skill", LONG, {"skill_load_cap": cap}, section="4")
-    assert out.startswith("# Skill: long - section 4 of 5: Rules [always]\n\n## Rules [always]\n")
+    assert out.startswith(f"# Skill: long - section 4 of 5: Rules [always]{stamp(LONG)}\n\n## Rules [always]\n")
 
 
 # ── Setting: registry and API ──────────────────────────────────────────────
@@ -361,8 +396,9 @@ CAPPED_BLOCK = (
     "## Skills\n"
     "You have 2 skills equipped. "
     "Call `list_my_skills()` for descriptions, "
-    "`load_skill(\"name\")` for instructions (a long skill comes back as a contents list "
-    "plus its first part; ask for more with section=).\n\n"
+    '`load_skill("name")` for instructions. Marked skills show the contents, intro, first '
+    "section and [always] sections only. Unmarked skills load whole up to the cap, "
+    "then show the contents and opening sections. Use section= for more.\n\n"
     "Equipped: alpha, beta"
 )
 

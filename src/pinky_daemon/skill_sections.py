@@ -1,18 +1,15 @@
 """Split a skill's text into sections and render a capped or single-section load.
 
-Long skills fill the context window when loaded whole. An agent can opt in to a
-cap: a skill longer than the cap then loads as its contents list, the first part
-(whole sections from the top that fit the cap) and every section whose heading
-ends with `` [always]``, unless that would not be shorter than the whole skill,
-in which case it loads whole. Any other section is one ``section=`` call away.
+With a cap, marked skills show only the intro, first section and [always]
+sections. Unmarked skills keep as many consecutive opening sections as fit.
+A short load includes a contents list. Return the whole skill if that saves no space.
 
-Pure functions only (no I/O). With no cap, a load without a section, and any
-load with ``section="all"``, is exactly the whole-skill text ``load_skill`` has
-always returned.
+Only an uncapped default load omits the digest of the original directive.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -26,7 +23,8 @@ INTRO_LABEL = "(intro)"
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
 # 0-3 spaces, exactly one or two '#', one space, then the rest of the line.
 _HEADING = re.compile(r" {0,3}#{1,2} (.*)")
-_FENCE_OPEN = re.compile(r"`{3,}|~{3,}")
+# A backtick fence's info string cannot contain a backtick. Tildes have no such rule.
+_FENCE_OPEN = re.compile(r"`{3,}(?=[^`]*\Z)|~{3,}")
 _CLOSING_HASHES = re.compile(r"(?:^|[ \t])#+\Z")
 _DIGITS = re.compile(r"[0-9]+")
 
@@ -78,6 +76,16 @@ def _heading_text(rest: str) -> str:
     return text.strip()
 
 
+def _count_marked_headings(text: str) -> int:
+    """Count marked heading lines even when they appear inside a fence."""
+    count = 0
+    for line in _LINE.finditer(text):
+        heading = _HEADING.fullmatch(line.group().rstrip("\r\n"))
+        if heading and _heading_text(heading.group(1)).endswith(ALWAYS_MARKER):
+            count += 1
+    return count
+
+
 def split_sections(text: str) -> list[Section]:
     """Split at '#'/'##' heading lines outside fenced code blocks.
 
@@ -126,6 +134,15 @@ def full_text(name: str, description, directive) -> str:
     return f"{_header(name, description)}\n\n{directive}"
 
 
+def _stamp(directive: str) -> str:
+    return f" [sha256: {hashlib.sha256(directive.encode('utf-8')).hexdigest()[:12]}]"
+
+
+def _stamp_first_line(output: str, stamp: str) -> str:
+    first, newline, rest = output.partition("\n")
+    return f"{first}{stamp}{newline}{rest}"
+
+
 def _ranges(numbers: list[int]) -> str:
     runs: list[list[int]] = []
     for number in numbers:
@@ -154,43 +171,47 @@ def _gap_line(previous: str, numbers: list[int]) -> str:
 
 
 def render_default(name: str, description, directive, cap: int) -> str:
-    """Load without a section argument: the whole skill, or a partial load over the cap."""
+    """Load the whole skill or its marked or size-limited selection."""
     whole = full_text(name, description, directive)
-    if (
-        type(cap) is not int
-        or cap <= 0
-        or not isinstance(directive, str)
-        or len(directive) <= cap
-    ):
+    if type(cap) is not int or cap <= 0 or not isinstance(directive, str):
+        return whole
+
+    stamp = _stamp(directive)
+    whole = _stamp_first_line(whole, stamp)
+    has_marker = ALWAYS_MARKER in directive
+    if len(directive) <= cap and not has_marker:
         return whole
     sections = split_sections(directive)
     if len(sections) < 3:  # Section 0 plus fewer than two headings.
         return whole
 
-    served = {0, 1}
-    counted = len(sections[0].text) + (0 if sections[1].always else len(sections[1].text))
-    for section in sections[2:]:
-        if section.always:
-            served.add(section.number)
-        elif counted + len(section.text) <= cap:
+    marked = {s.number for s in sections if s.always}
+    # A fence can hide a real heading from the splitter. Keep the whole text
+    # even when the missed heading is just an example in a closed fence.
+    if has_marker and _count_marked_headings(directive) != len(marked):
+        return whole
+    served = {0, 1} | marked
+    if not marked:
+        counted = len(sections[0].text) + len(sections[1].text)
+        for section in sections[2:]:
+            if counted + len(section.text) > cap:
+                break
             served.add(section.number)
             counted += len(section.text)
-        else:
-            break
-    served.update(section.number for section in sections if section.always)
     if len(served) == len(sections):
         return whole
 
     not_shown = [section.number for section in sections if section.number not in served]
     served_chars = sum(len(section.text) for section in sections if section.number in served)
+    reason = "marked sections" if marked else f"cap {cap}"
     notice = (
-        f"[Partial load: {served_chars} of {len(directive)} characters (cap {cap}). "
+        f"[Partial load: {served_chars} of {len(directive)} characters ({reason}). "
         f"Not shown: sections {_ranges(not_shown)}. Read one with load_skill(\"{name}\", "
         f"section=\"<number or heading>\"), or section=\"all\" for the full text."
     )
-    if len(sections[1].text) > cap:
+    if not marked and len(sections[1].text) > cap:
         notice += " Section 1 is longer than the cap and is shown whole."
-    notice += "]"
+    notice = _stamp_first_line(notice + "]", stamp)
 
     body: list[str] = []
     gap: list[int] = []
@@ -216,8 +237,15 @@ def render_default(name: str, description, directive, cap: int) -> str:
 
 def render_section(name: str, description, directive, section: str) -> str:
     """Load with a section argument: "all", a section number or an exact heading."""
+    if not isinstance(directive, str):
+        return full_text(name, description, directive)
+    output = _render_section(name, description, directive, section)
+    return _stamp_first_line(output, _stamp(directive))
+
+
+def _render_section(name: str, description, directive: str, section: str) -> str:
     wanted = section.strip()
-    if wanted == "all" or not isinstance(directive, str):
+    if wanted == "all":
         return full_text(name, description, directive)
     sections = split_sections(directive)
     last = len(sections) - 1

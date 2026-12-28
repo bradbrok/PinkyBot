@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 
 def filler(label: str, size: int) -> str:
     """Return about ``size`` characters of plain lines (no headings, no fences)."""
@@ -17,12 +19,21 @@ def today_output(name: str, description, directive) -> str:
     return f"{header}\n\n{directive}"
 
 
+def stamp(directive: str) -> str:
+    return f" [sha256: {hashlib.sha256(directive.encode('utf-8')).hexdigest()[:12]}]"
+
+
+def stamped_output(name, description, directive):
+    return today_output(name + stamp(directive), description, directive)
+
+
 def assert_partial(out: str, name: str, description, directive) -> None:
-    """``out`` is a partial load, and strictly shorter than today's output."""
+    """``out`` is a partial load, and strictly shorter than the stamped whole load."""
     whole = today_output(name, description, directive)
     header = whole[: len(whole) - len(directive)]
     assert out.startswith(f"{header}[Partial load: ")
-    assert len(out) < len(whole), (len(out), len(whole))
+    assert out[len(header):].splitlines()[0].endswith(stamp(directive))
+    assert len(out) < len(stamped_output(name, description, directive))
 
 
 # Over 20000 characters, several headings, a fence with heading-like lines,
@@ -56,6 +67,20 @@ ALWAYS_LAST = (
     + "## Never Do [always]\n" + filler("never", 400)
 )
 
+# The first mark forces a partial load even when the whole text fits. If the
+# splitter misses Safety, its instructions disappear along with the example.
+EXAMPLE = "# Start [always]\n## Example\n" + filler("example", 3000)
+SAFETY = "## Safety [always]\nCheck before proceeding.\n"
+INLINE_CODE = EXAMPLE + "```example```\n" + SAFETY
+FENCED_SAFETY = {
+    "unclosed": EXAMPLE + "```python\n" + SAFETY,
+    "closed": EXAMPLE + "```python\n" + SAFETY + "```\n",
+    # The splitter treats the indented line as a closer, then opens another
+    # fence where Markdown closes the first one.
+    "indented-close": EXAMPLE + "```\n    ```\n```\n" + SAFETY + "```\n",
+    "tab-open": EXAMPLE + "\t~~~\n" + SAFETY + "~~~\n",
+}
+
 # name -> (description, directive)
 FIXTURES = {
     "short": ("A short skill", SHORT),
@@ -65,3 +90,17 @@ FIXTURES = {
     "fences": ("Fenced code", FENCES),
     "always-last": ("", ALWAYS_LAST),
 }
+
+
+def assert_fences_load(out: str, name: str, cap: int) -> None:
+    """Check the actual bodies served for the unmarked fences fixture."""
+    description, text = FIXTURES["fences"]
+    if cap == 200_000:
+        assert out == stamped_output(name, description, text)
+        return
+    assert_partial(out, name, description, text)
+    if cap == 2000:
+        assert out.endswith(text.split("## After Fences\n")[0] + "[Not shown: sections 2-3]\n")
+    else:
+        assert cap == 20_000
+        assert out.endswith(text.split("## Tail\n")[0] + "[Not shown: sections 3]\n")
