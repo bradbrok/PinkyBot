@@ -17,8 +17,12 @@ from pinky_daemon.agent_registry import AgentRegistry
 from pinky_self.server import create_server
 from tests.skill_sections_support import (
     ALWAYS_LAST,
+    FENCED_SAFETY,
     FIXTURES,
+    INLINE_CODE,
     LONG,
+    SAFETY,
+    assert_fences_load,
     assert_partial,
     stamp,
     stamped_output,
@@ -118,6 +122,34 @@ def test_tool_description_and_parameters():
 
 
 # ── Tool: capped output ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("cap", [2000, 20_000, 200_000])
+def test_unmarked_skill_uses_agent_cap(cap):
+    description, text = FIXTURES["fences"]
+    out, _ = _run("fences", description, text, {"skill_load_cap": cap})
+    assert_fences_load(out, "fences", cap)
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+def test_inline_code_keeps_safety_visible_and_selectable(cap):
+    agent = {"skill_load_cap": cap}
+    out, _ = _run("demo", "", INLINE_CODE, agent)
+    assert_partial(out, "demo", "", INLINE_CODE)
+    assert "3. Safety [always] - " in out
+    assert out.endswith("[Not shown: sections 2]\n" + SAFETY)
+    section, _ = _run("demo", "", INLINE_CODE, agent, section="Safety [always]")
+    assert section == (
+        f"# Skill: demo - section 3 of 3: Safety [always]{stamp(INLINE_CODE)}\n\n" + SAFETY
+    )
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+@pytest.mark.parametrize("case", FENCED_SAFETY)
+def test_missed_marked_heading_loads_whole(cap, case):
+    text = FENCED_SAFETY[case]
+    out, _ = _run("demo", "", text, {"skill_load_cap": cap})
+    assert out == stamped_output("demo", "", text)
 
 
 def test_cap_set_returns_contents_and_first_part():

@@ -15,8 +15,12 @@ from pinky_daemon.skill_sections import (
     validate_skill_load_cap,
 )
 from tests.skill_sections_support import (
+    EXAMPLE,
+    FENCED_SAFETY,
     FIXTURES,
+    INLINE_CODE,
     LONG,
+    SAFETY,
     assert_partial,
     stamp,
     stamped_output,
@@ -58,6 +62,8 @@ ROUND_TRIP = {
     ),
     "indented fence opens": ("# A\n      ```\n# x\n      ```\n## B\n", ["A", "B"]),
     "two backticks are not a fence": ("# A\n``\n# B\n", ["A", "B"]),
+    "one backtick in info string": ("# A\n```lang `x\n# B\n", ["A", "B"]),
+    "tilde info permits backticks": ("# A\n~~~`x`\n# x\n~~~\n# B\n", ["A", "B"]),
     "unclosed fence runs to the end": ("# A\n```\n## x\n# y\n", ["A"]),
     "crlf": ("Intro\r\n# A\r\nbody\r\n## B\r\nmore\r\n", ["A", "B"]),
     "lone cr": ("# A\rbody\r## B\r", ["A", "B"]),
@@ -370,14 +376,51 @@ def test_default_load_is_stamped_whole_or_shorter():
 
 
 @pytest.mark.parametrize("fence", ["```", "~~~"])
-def test_fenced_marker_does_not_disable_fill(fence):
+def test_closed_fence_with_a_marked_heading_loads_whole(fence):
     first = f"# Start\n{fence}\n## Example [always]\n{fence}\n"
     second = sec("Middle", 800)
     text = first + second + sec("Tail", 3000)
-    assert render_default("demo", "", text, 2000).endswith(
-        first + second + "[Not shown: sections 3]\n"
-    )
+    assert not any(s.always for s in split_sections(text))
+    assert render_default("demo", "", text, 2000) == stamped_output("demo", "", text)
     assert render_default("demo", "", text, len(text)) == stamped_output("demo", "", text)
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+def test_inline_code_keeps_the_following_marked_section(cap):
+    out = render_default("demo", "", INLINE_CODE, cap)
+    assert_partial(out, "demo", "", INLINE_CODE)
+    assert f"3. Safety [always] - {len(SAFETY)} characters - shown" in out
+    assert out.endswith("# Start [always]\n[Not shown: sections 2]\n" + SAFETY)
+    assert render_section("demo", "", INLINE_CODE, "Safety [always]") == (
+        f"# Skill: demo - section 3 of 3: Safety [always]{stamp(INLINE_CODE)}\n\n" + SAFETY
+    )
+
+
+def test_inline_code_keeps_unmarked_sections_separate_above_cap():
+    first = "# Start\n```example```\n"
+    text = first + sec("Tail", 3000)
+    assert render_default("demo", "", text, 2000).endswith(first + "[Not shown: sections 2]\n")
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+def test_marked_heading_immediately_after_indented_fence_closer_is_visible(cap):
+    text = EXAMPLE + "```\n    ```\n" + SAFETY
+    assert render_default("demo", "", text, cap).endswith(SAFETY)
+
+
+@pytest.mark.parametrize("cap", [2000, 200_000])
+@pytest.mark.parametrize("case", FENCED_SAFETY)
+def test_missed_marked_heading_loads_whole(cap, case):
+    text = FENCED_SAFETY[case]
+    assert render_default("demo", "", text, cap) == stamped_output("demo", "", text)
+
+
+def test_only_raw_marked_headings_trigger_the_fallback():
+    text = EXAMPLE + "```\r\nplain [always]\r### Deep [always]\n## Other [Always]\n"
+    out = render_default("demo", "", text, 200_000)
+    assert out.endswith("# Start [always]\n[Not shown: sections 2]\n")
+    text += "   # Start [always] ###  \r"
+    assert render_default("demo", "", text, 200_000) == stamped_output("demo", "", text)
 
 
 def test_digest_covers_the_original_directive_including_hidden_text():

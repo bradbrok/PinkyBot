@@ -67,6 +67,20 @@ ALWAYS_LAST = (
     + "## Never Do [always]\n" + filler("never", 400)
 )
 
+# The first mark forces a partial load even when the whole text fits. If the
+# splitter misses Safety, its instructions disappear along with the example.
+EXAMPLE = "# Start [always]\n## Example\n" + filler("example", 3000)
+SAFETY = "## Safety [always]\nCheck before proceeding.\n"
+INLINE_CODE = EXAMPLE + "```example```\n" + SAFETY
+FENCED_SAFETY = {
+    "unclosed": EXAMPLE + "```python\n" + SAFETY,
+    "closed": EXAMPLE + "```python\n" + SAFETY + "```\n",
+    # The splitter treats the indented line as a closer, then opens another
+    # fence where Markdown closes the first one.
+    "indented-close": EXAMPLE + "```\n    ```\n```\n" + SAFETY + "```\n",
+    "tab-open": EXAMPLE + "\t~~~\n" + SAFETY + "~~~\n",
+}
+
 # name -> (description, directive)
 FIXTURES = {
     "short": ("A short skill", SHORT),
@@ -76,3 +90,17 @@ FIXTURES = {
     "fences": ("Fenced code", FENCES),
     "always-last": ("", ALWAYS_LAST),
 }
+
+
+def assert_fences_load(out: str, name: str, cap: int) -> None:
+    """Check the actual bodies served for the unmarked fences fixture."""
+    description, text = FIXTURES["fences"]
+    if cap == 200_000:
+        assert out == stamped_output(name, description, text)
+        return
+    assert_partial(out, name, description, text)
+    if cap == 2000:
+        assert out.endswith(text.split("## After Fences\n")[0] + "[Not shown: sections 2-3]\n")
+    else:
+        assert cap == 20_000
+        assert out.endswith(text.split("## Tail\n")[0] + "[Not shown: sections 3]\n")

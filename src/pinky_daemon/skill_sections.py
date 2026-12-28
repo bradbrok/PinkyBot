@@ -23,7 +23,8 @@ INTRO_LABEL = "(intro)"
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
 # 0-3 spaces, exactly one or two '#', one space, then the rest of the line.
 _HEADING = re.compile(r" {0,3}#{1,2} (.*)")
-_FENCE_OPEN = re.compile(r"`{3,}|~{3,}")
+# A backtick fence's info string cannot contain a backtick. Tildes have no such rule.
+_FENCE_OPEN = re.compile(r"`{3,}(?=[^`]*\Z)|~{3,}")
 _CLOSING_HASHES = re.compile(r"(?:^|[ \t])#+\Z")
 _DIGITS = re.compile(r"[0-9]+")
 
@@ -73,6 +74,16 @@ def _heading_text(rest: str) -> str:
     if closing:
         text = text[: closing.start()]
     return text.strip()
+
+
+def _count_marked_headings(text: str) -> int:
+    """Count marked heading lines even when they appear inside a fence."""
+    count = 0
+    for line in _LINE.finditer(text):
+        heading = _HEADING.fullmatch(line.group().rstrip("\r\n"))
+        if heading and _heading_text(heading.group(1)).endswith(ALWAYS_MARKER):
+            count += 1
+    return count
 
 
 def split_sections(text: str) -> list[Section]:
@@ -167,13 +178,18 @@ def render_default(name: str, description, directive, cap: int) -> str:
 
     stamp = _stamp(directive)
     whole = _stamp_first_line(whole, stamp)
-    if len(directive) <= cap and ALWAYS_MARKER not in directive:
+    has_marker = ALWAYS_MARKER in directive
+    if len(directive) <= cap and not has_marker:
         return whole
     sections = split_sections(directive)
     if len(sections) < 3:  # Section 0 plus fewer than two headings.
         return whole
 
     marked = {s.number for s in sections if s.always}
+    # A fence can hide a real heading from the splitter. Keep the whole text
+    # even when the missed heading is just an example in a closed fence.
+    if has_marker and _count_marked_headings(directive) != len(marked):
+        return whole
     served = {0, 1} | marked
     if not marked:
         counted = len(sections[0].text) + len(sections[1].text)
