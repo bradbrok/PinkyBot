@@ -1046,7 +1046,7 @@ class AgentScheduler:
         if now is None:
             now = time.time()
         minute = math.floor(now / 60) * 60
-        if self._startup_minute is not None and minute <= self._startup_minute:
+        if minute == self._startup_minute:
             return True
         self._run_outbox_reaper_if_due(now)
         try:
@@ -1127,6 +1127,8 @@ class AgentScheduler:
         if dt is None:
             return False
         scheduled_at = dt.timestamp()
+        if scheduled_at < current_minute and schedule.edited_at > scheduled_at:
+            return False
         lateness = max(0.0, now - scheduled_at)
         prompt = schedule.prompt or f"Scheduled wake: {schedule.name}"
         if startup:
@@ -1160,16 +1162,18 @@ class AgentScheduler:
                 schedule.id,
                 now,
                 expected_last_run=schedule.last_run,
+                expected_edited_at=schedule.edited_at,
             )
         else:
             claimed, _ = self._registry.claim_schedule_fire(
                 schedule.id,
                 timestamp=now,
                 expected_last_run=schedule.last_run,
+                expected_edited_at=schedule.edited_at,
                 agent_name=schedule.agent_name,
                 schedule_name=schedule.name,
                 prompt=prompt,
-                **({"recovered_slot": scheduled_at} if startup else {}),
+                recovered_slot=scheduled_at if startup else None,
             )
         if not claimed:
             _log(
@@ -1206,10 +1210,7 @@ class AgentScheduler:
         # mutable last_run from storage.
         schedule.last_run = now
 
-        # Wake one-shots were disabled inside the winning outbox claim.
         if schedule.one_shot:
-            if schedule.direct_send:
-                self._registry.toggle_schedule(schedule.id, False)
             _log(
                 f"scheduler: one-shot schedule '{schedule.name}' (#{schedule.id}) "
                 "auto-disabled after firing"

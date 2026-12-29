@@ -456,3 +456,75 @@ async def test_first_live_tick_in_next_minute_keeps_both_start_minute_fires(boot
     await until(lambda: not engine._schedule_delivery_tasks)
     assert boot.fired == ["wake"]
     boot.send.assert_awaited_once_with("worker", "telegram", "test", "send")
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("change", ["edit", "re-enable"])
+async def test_delayed_tick_skips_slots_before_edit_or_reenable(boot, direct, change):
+    row = boot.add(
+        "changed", "30 15 * * *" if change == "edit" else "0 14 * * *",
+        direct_send=direct, target_channel="test",
+    )
+    if change == "re-enable":
+        assert boot.reg.toggle_schedule(row.id, False)
+    engine = await boot.reopen(DUE + 59)
+    await engine.start()
+    boot.now = DUE + 61
+    if change == "edit":
+        boot.reg.update_schedule(row.id, cron="0 14 * * *")
+    else:
+        assert boot.reg.toggle_schedule(row.id, True)
+    await until(lambda: engine.last_tick_completed_at and not engine._schedule_delivery_tasks)
+    assert not boot.fired
+    boot.send.assert_not_awaited()
+    assert not boot.reg.get_schedule(row.id).last_run
+
+
+@pytest.mark.parametrize("direct", [False, True])
+async def test_replacement_one_shot_survives_stale_live_claim(boot, monkeypatch, direct):
+    row = boot.add("old", direct_send=direct, target_channel="test", one_shot=direct)
+    engine = await boot.reopen(DUE + 5)
+    other = AgentRegistry(boot.reg._db_path)
+    try:
+        read = boot.reg.get_all_schedules
+
+        def replace_after_read(**kwargs):
+            schedules = read(**kwargs)
+            assert other.update_schedule(row.id, cron="30 15 * * *", prompt="new", one_shot=True)
+            return schedules
+
+        with monkeypatch.context() as patch:
+            patch.setattr(boot.reg, "get_all_schedules", replace_after_read)
+            await engine._check_schedules(boot.now)
+        await until(lambda: not engine._schedule_delivery_tasks)
+        replacement = other.get_schedule(row.id)
+        assert replacement.enabled and replacement.one_shot and not replacement.last_run
+        assert not boot.fired and not boot.reg.list_schedule_wake_ledger()
+        boot.send.assert_not_awaited()
+
+        boot.now = DUE + 90 * 60
+        await engine._check_schedules(boot.now)
+        await until(lambda: not engine._schedule_delivery_tasks)
+        assert not other.get_schedule(row.id).enabled
+        if direct:
+            boot.send.assert_awaited_once_with("worker", "telegram", "test", "new")
+        else:
+            assert boot.fired == ["new"]
+    finally:
+        other.close()
+
+
+async def test_clock_rewind_before_start_reopens_the_live_minute_once(boot):
+    boot.add("crossed")
+    boot.reg.delete_setting(KEY)
+    engine = await boot.reopen(DUE + 60)
+    assert engine.prepare_startup_schedules()
+    boot.now = DUE - 1
+    await engine.start()
+    await until(lambda: engine.last_tick_completed_at)
+    assert not boot.fired
+    for now in (DUE + 61, DUE + 91):
+        boot.now = now
+        await engine._check_schedules(now)
+        await until(lambda: not engine._schedule_delivery_tasks)
+    assert boot.fired == ["crossed"]
