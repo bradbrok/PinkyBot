@@ -439,3 +439,20 @@ async def test_failed_schedule_does_not_block_recovery_of_its_neighbors(boot, mo
     await until(lambda: not engine._pending_replay_tasks)
     assert boot.fired == [LATE + "first", LATE + "last", LATE + "bad"]
     assert boot.reg.get_setting(KEY) == str(boot.now)
+
+
+async def test_first_live_tick_in_next_minute_keeps_both_start_minute_fires(boot):
+    boot.add("wake")
+    boot.add("send", direct_send=True, target_channel="test")
+    engine = await boot.reopen(DUE + 59)
+    await engine.start()
+    # Advance before yielding to the loop that start() just queued.
+    boot.now = DUE + 61
+    await until(lambda: engine.last_tick_completed_at and not engine._schedule_delivery_tasks)
+    assert engine.last_tick_started_at == DUE + 61
+    assert (boot.fired, boot.send.await_count) == (["wake"], 1)
+    boot.now += 30
+    await engine._check_schedules(boot.now)
+    await until(lambda: not engine._schedule_delivery_tasks)
+    assert boot.fired == ["wake"]
+    boot.send.assert_awaited_once_with("worker", "telegram", "test", "send")

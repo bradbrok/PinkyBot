@@ -1072,8 +1072,8 @@ class AgentScheduler:
             )
         self._startup_failures = 0
         self._startup_minute = minute
-        # Only a complete live scan can advance the durable checkpoint.
-        self._last_cron_evaluated_at = minute
+        # Include the start minute even if the first live tick lands in the next one.
+        self._last_cron_evaluated_at = minute - 1
         return True
 
     def _replay_startup_wakes(self) -> None:
