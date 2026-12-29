@@ -271,7 +271,7 @@ async def test_stale_snapshot_loses_claim_or_abandonment(boot, monkeypatch):
     assert boot.reg.get_schedule(edited.id).enabled
 
 
-async def test_abandon_failure_rolls_back_disable(boot):
+async def test_abandon_failure_rolls_back_disable(boot, capsys):
     missed = boot.add("missed", one_shot=True, direct_send=True)
     before = boot.reg.get_setting(KEY)
     await boot.reopen()
@@ -279,7 +279,7 @@ async def test_abandon_failure_rolls_back_disable(boot):
                             BEGIN SELECT RAISE(ABORT, 'write failure'); END""")
     await boot.engine.start()
     await until(lambda: boot.engine.consecutive_tick_errors or boot.engine.last_tick_completed_at)
-    assert boot.engine.consecutive_tick_errors
+    assert "write failure" in capsys.readouterr().err
     assert boot.reg.get_schedule(missed.id).enabled
     assert boot.reg.get_setting(KEY) == before
     assert not boot.reg._db.in_transaction
@@ -330,3 +330,112 @@ async def test_missed_one_shot_visible_before_launch_and_expires(tmp_path, boot,
         assert_owed_context(app, [row], [], commit=True)
     finally:
         reg.close()
+
+
+async def test_long_boot_recovers_only_the_gap_before_live_scan(boot, monkeypatch):
+    earlier = boot.add("earlier")
+    boot.add("boundary", "3 14 * * *")
+    boot.add("direct", "5 14 * * *", direct_send=True, target_channel="test")
+    boot.add("wake", "6 14 * * *")
+    direct_once = boot.add(
+        "send once", "7 14 * * *", one_shot=True, direct_send=True, target_channel="test",
+    )
+    once = boot.add("once", "8 14 * * *", one_shot=True)
+    boot.add("near", "9,20 14 * * *")
+    boot.add("current", "15 14 * * *")
+    before = boot.reg.get_setting(KEY)
+    engine = await boot.reopen()
+    claim = Mock(wraps=boot.reg.claim_schedule_fire)
+    monkeypatch.setattr(boot.reg, "claim_schedule_fire", claim)
+    assert engine.prepare_startup_schedules()
+    assert boot.reg.get_setting(KEY) == before
+    # A session can consume earlier work while the rest are still launching.
+    await engine._replay_pending_for_agent("worker")
+    assert boot.fired == [LATE + "earlier"]
+    boot.now += 12 * 60
+    await engine.start()
+    assert boot.reg.get_setting(KEY) == before
+    await until(lambda: engine.last_tick_completed_at and not engine._pending_replay_tasks)
+    boot.send.assert_not_awaited()
+    assert boot.fired == [
+        LATE + "earlier",
+        "[Late wake: due 2026-12-28 14:03 PST, the daemon was down]\nboundary",
+        "[Late wake: due 2026-12-28 14:06 PST, the daemon was down]\nwake",
+        "[Late wake: due 2026-12-28 14:08 PST, the daemon was down]\nonce",
+        "current",
+    ]
+    assert [call.args[0] for call in claim.call_args_list].count(earlier.id) == 1
+    assert not boot.reg.get_schedule(once.id).enabled
+    assert not boot.reg.get_schedule(direct_once.id).enabled
+    missed, = boot.reg.list_schedule_wake_ledger(state="abandoned")
+    assert missed.schedule_id == direct_once.id and missed.fired_at == NOW + 4 * 60
+    assert boot.reg.get_setting(KEY) == str(boot.now)
+
+
+async def test_short_boot_has_no_second_recovery_pass(boot, monkeypatch):
+    boot.add("prior")
+    engine = await boot.reopen()
+    scan = Mock(wraps=engine._scan_schedules)
+    monkeypatch.setattr(engine, "_scan_schedules", scan)
+    assert engine.prepare_startup_schedules()
+    boot.now += 59
+    await engine.start()
+    await until(lambda: engine.last_tick_completed_at and not engine._pending_replay_tasks)
+    assert [call.kwargs.get("startup", False) for call in scan.call_args_list] == [True, False]
+    assert boot.fired == [LATE + "prior"]
+
+
+async def test_three_failed_attempts_release_live_clock_and_keep_owed_replay(
+    boot, monkeypatch, capsys,
+):
+    before = boot.reg.get_setting(KEY)
+    owed = boot.add("owed", "0 16 * * *")
+    boot.reg.persist_schedule_wake(
+        owed.id, agent_name="worker", schedule_name=owed.name, prompt="owed", fired_at=NOW - 30,
+    )
+    boot.add("live", "* * * * *")
+    boot.add("missed")
+    engine = await boot.reopen()
+    read = Mock(side_effect=[OSError("first failure"), OSError("second"), OSError("third")])
+    monkeypatch.setattr(engine, "_read_cron_checkpoint", read)
+    await engine.start()
+    await until(lambda: engine.last_tick_completed_at or engine.consecutive_tick_errors)
+    await until(lambda: not engine._pending_replay_tasks)
+    assert boot.fired == ["owed"]
+    assert boot.reg.get_setting(KEY) == before
+    for _ in range(5):
+        boot.now += 60
+        await engine._check_schedules(boot.now)
+        await until(lambda: not engine._schedule_delivery_tasks)
+    assert read.call_count == 3
+    assert boot.fired == ["owed"] + ["live"] * 5
+    assert boot.reg.get_setting(KEY) == str(boot.now)
+    lines = [line for line in capsys.readouterr().err.splitlines() if "STARTUP_CRON_GAVE_UP" in line]
+    assert len(lines) == 1 and "first failure" in lines[0]
+
+
+async def test_failed_schedule_does_not_block_recovery_of_its_neighbors(boot, monkeypatch, capsys):
+    before = boot.reg.get_setting(KEY)
+    boot.add("first")
+    bad = boot.add("bad")
+    boot.add("last")
+    engine = await boot.reopen()
+    claim = boot.reg.claim_schedule_fire
+
+    def fail_one(schedule_id, **kwargs):
+        if schedule_id == bad.id:
+            raise OSError("bad schedule")
+        return claim(schedule_id, **kwargs)
+
+    monkeypatch.setattr(boot.reg, "claim_schedule_fire", fail_one)
+    await engine.start()
+    await until(lambda: engine.last_tick_completed_at or engine.consecutive_tick_errors)
+    await until(lambda: not engine._pending_replay_tasks)
+    assert boot.fired == [LATE + "first", LATE + "last"]
+    assert boot.reg.get_setting(KEY) == before
+    assert f"schedule={bad.id} failed" in capsys.readouterr().err
+    monkeypatch.setattr(boot.reg, "claim_schedule_fire", claim)
+    await engine._check_schedules(boot.now)
+    await until(lambda: not engine._pending_replay_tasks)
+    assert boot.fired == [LATE + "first", LATE + "last", LATE + "bad"]
+    assert boot.reg.get_setting(KEY) == str(boot.now)
