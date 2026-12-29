@@ -245,23 +245,46 @@ def create_server(
                 f"{result.get('cron', '')} ({result.get('timezone', '')})."
             )
 
+        def _recent_one_shot(schedule: dict, now: float) -> bool:
+            if not schedule.get("one_shot"):
+                return False
+            # The newest valid fire is recent if either timestamp is in the window.
+            fires = (schedule.get("last_run"), schedule.get("last_accepted_fired_at"))
+            return any(
+                type(fired) in (int, float) and 0 < fired <= now and now - fired <= 86_400
+                for fired in fires
+            )
+
         @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-        def list_my_schedules() -> str:
-            """List all your cron schedules with status, fire and delivery times."""
+        def list_my_schedules(include_disabled: bool = False) -> str:
+            """List enabled schedules and one-shots that fired in the last 24 hours.
+            Set include_disabled=true to show all schedules.
+            """
             result = _api("GET", f"/agents/{agent_name}/schedules?enabled_only=false")
             if "error" in result:
                 return f"Failed to list schedules: {result['error']}"
             schedules = result.get("schedules", [])
             if not schedules:
                 return "No schedules set."
+            now = time.time()
             lines = []
             for s in schedules:
+                if not include_disabled and not s["enabled"] and not _recent_one_shot(s, now):
+                    continue
                 status = "active" if s["enabled"] else "disabled"
                 last = s.get("last_run", 0)
                 last_str = f"last ran at {last}" if last else "never run"
                 delivered = s.get("last_delivered", 0)
                 delivered_str = f"last delivered at {delivered}" if delivered else "never delivered"
                 lines.append(f"#{s['id']} [{status}] {s['name']}: {s['cron']} — {s.get('prompt', '')[:80]} ({last_str}, {delivered_str})")
+            hidden = len(schedules) - len(lines)
+            if hidden:
+                if not lines:
+                    lines.append("No active schedules.")
+                noun = "schedule" if hidden == 1 else "schedules"
+                lines.append(
+                    f"{hidden} disabled {noun} hidden. Use include_disabled=true to show all."
+                )
             return "\n".join(lines)
 
         @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))

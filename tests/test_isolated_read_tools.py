@@ -141,6 +141,10 @@ def test_task_and_schedule_tools_keep_working(layout, monkeypatch, transport):
     schedules = transport.functions["list_my_schedules"]()
     assert "private-wake-tenant" in schedules and "private-wake-peer" not in schedules
     schedule = layout.agents.get_schedules("tenant")[0]
+    layout.agents.toggle_schedule(schedule.id, enabled=False)
+    assert schedule.prompt not in transport.functions["list_my_schedules"]()
+    history = transport.functions["list_my_schedules"](include_disabled=True)
+    assert schedule.prompt in history and "private-wake-peer" not in history
     full = json.loads(transport.functions["get_schedule"](schedule_id=schedule.id))
     assert full["agent_name"] == "tenant"
 
