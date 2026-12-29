@@ -2073,35 +2073,13 @@ class TestScheduler:
         real_claim = registry.claim_schedule_fire
         competing_claim_made = False
 
-        def lose_to_competing_claim(
-            schedule_id,
-            *,
-            timestamp,
-            expected_last_run,
-            agent_name,
-            schedule_name,
-            prompt,
-        ):
+        def lose_to_competing_claim(schedule_id, **kwargs):
             nonlocal competing_claim_made
             if not competing_claim_made:
                 competing_claim_made = True
-                claimed, _row = real_claim(
-                    schedule_id,
-                    timestamp=timestamp,
-                    expected_last_run=expected_last_run,
-                    agent_name=agent_name,
-                    schedule_name=schedule_name,
-                    prompt=prompt,
-                )
+                claimed, _row = real_claim(schedule_id, **kwargs)
                 assert claimed is True
-            return real_claim(
-                schedule_id,
-                timestamp=timestamp,
-                expected_last_run=expected_last_run,
-                agent_name=agent_name,
-                schedule_name=schedule_name,
-                prompt=prompt,
-            )
+            return real_claim(schedule_id, **kwargs)
 
         class Activity:
             def log(self, agent_name, event_type, summary):

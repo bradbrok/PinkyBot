@@ -926,6 +926,7 @@ class AgentSchedule:
     # accepted receipt rows, so replay's floor never loses ordering evidence
     # to retention configuration (#635).
     last_accepted_fired_at: float = 0.0
+    edited_at: float = 0.0  # Snapshot for the scheduler's compare-and-swap.
 
     def to_dict(self) -> dict:
         return {
@@ -946,6 +947,28 @@ class AgentSchedule:
             "one_shot": self.one_shot,
         }
 
+
+MISSED_SCHEDULE_REASON = "missed while the daemon was down, not fired"
+
+_SCHEDULE_SELECT = """SELECT id, agent_name, name, cron, prompt, timezone, enabled,
+    last_run, last_delivered, created_at, direct_send, target_channel, one_shot,
+    last_accepted_fired_at, edited_at FROM agent_schedules"""
+
+# Both delivery paths retire a one-shot in the same write that wins the fire.
+_SCHEDULE_CLAIM = """UPDATE agent_schedules SET last_run=?,
+    enabled=CASE WHEN one_shot=1 THEN 0 ELSE enabled END
+    WHERE id=? AND last_run=? AND enabled=1 AND edited_at=COALESCE(?, edited_at)"""
+
+# Check edits and outstanding work inside the claim. A slot before the
+# last edit or re-enable never belonged to the current definition.
+# Drain-parked wakes remain owed until released or abandoned.
+_RECOVERY_GUARD = """
+    AND agent_name=? AND edited_at<=?
+    AND NOT EXISTS (
+        SELECT 1 FROM pending_schedule_wakes
+        WHERE schedule_id=agent_schedules.id
+          AND accepted_at=0 AND parked_at=0 AND abandoned_at=0
+    )"""
 
 _SCHEDULE_WAKE_SELECT = """SELECT id, schedule_id, agent_name, schedule_name, prompt,
     fired_at, created_at, attempts, parked_at, accepted_at, failed_at, last_error,
@@ -2360,6 +2383,7 @@ class AgentRegistry:
             row[1] for row in self._db.execute("PRAGMA table_info(agent_schedules)").fetchall()
         }
         sched_migrations = [
+            ("edited_at", "REAL NOT NULL DEFAULT 0"),
             ("direct_send", "INTEGER NOT NULL DEFAULT 0"),
             ("target_channel", "TEXT NOT NULL DEFAULT ''"),
             ("one_shot", "INTEGER NOT NULL DEFAULT 0"),
@@ -5676,11 +5700,12 @@ except Exception as exc:
             target_channel=r[11] if len(r) > 11 else "",
             one_shot=bool(r[12]) if len(r) > 12 else False,
             last_accepted_fired_at=float(r[13]) if len(r) > 13 else 0.0,
+            edited_at=float(r[14]) if len(r) > 14 else 0.0,
         )
 
     def get_schedules(self, agent_name: str, *, enabled_only: bool = True) -> list[AgentSchedule]:
         """Get all schedules for an agent."""
-        sql = "SELECT id, agent_name, name, cron, prompt, timezone, enabled, last_run, last_delivered, created_at, direct_send, target_channel, one_shot, last_accepted_fired_at FROM agent_schedules WHERE agent_name=?"
+        sql = _SCHEDULE_SELECT + " WHERE agent_name=?"
         params: list = [agent_name]
         if enabled_only:
             sql += " AND enabled=1"
@@ -5690,7 +5715,7 @@ except Exception as exc:
 
     def get_all_schedules(self, *, enabled_only: bool = True) -> list[AgentSchedule]:
         """Get all schedules across all agents."""
-        sql = "SELECT id, agent_name, name, cron, prompt, timezone, enabled, last_run, last_delivered, created_at, direct_send, target_channel, one_shot, last_accepted_fired_at FROM agent_schedules"
+        sql = _SCHEDULE_SELECT
         if enabled_only:
             sql += " WHERE enabled=1"
         sql += " ORDER BY agent_name, created_at ASC"
@@ -5724,10 +5749,7 @@ except Exception as exc:
     def get_schedule(self, schedule_id: int) -> AgentSchedule | None:
         """Return one schedule regardless of enabled state."""
         row = self._db.execute(
-            """SELECT id, agent_name, name, cron, prompt, timezone, enabled,
-                      last_run, last_delivered, created_at, direct_send,
-                      target_channel, one_shot, last_accepted_fired_at
-               FROM agent_schedules WHERE id=?""",
+            _SCHEDULE_SELECT + " WHERE id=?",
             (schedule_id,),
         ).fetchone()
         return self._row_to_schedule(row) if row else None
@@ -5779,17 +5801,14 @@ except Exception as exc:
 
             set_clause = ", ".join(f"{field}=?" for field in updates)
             cursor = self._db.execute(
-                f"UPDATE agent_schedules SET {set_clause} WHERE id=?",
-                list(updates.values()) + [schedule_id],
+                f"UPDATE agent_schedules SET {set_clause}, edited_at=? WHERE id=?",
+                [*updates.values(), time.time(), schedule_id],
             )
             self._db.commit()
             if cursor.rowcount == 0:
                 return None
             row = self._db.execute(
-                """SELECT id, agent_name, name, cron, prompt, timezone, enabled, last_run,
-                          last_delivered, created_at, direct_send, target_channel, one_shot,
-                          last_accepted_fired_at
-                   FROM agent_schedules WHERE id=?""",
+                _SCHEDULE_SELECT + " WHERE id=?",
                 (schedule_id,),
             ).fetchone()
             return self._row_to_schedule(row) if row else None
@@ -5821,8 +5840,10 @@ except Exception as exc:
                     exclude_schedule_id=schedule_id,
                 )
             cursor = self._db.execute(
-                "UPDATE agent_schedules SET enabled=? WHERE id=? AND (? IS NULL OR agent_name=?)",
-                (int(enabled), schedule_id, agent_name, agent_name),
+                """UPDATE agent_schedules SET enabled=?,
+                       edited_at=CASE WHEN enabled=0 AND ? THEN ? ELSE edited_at END
+                   WHERE id=? AND (? IS NULL OR agent_name=?)""",
+                (int(enabled), int(enabled), time.time(), schedule_id, agent_name, agent_name),
             )
             self._db.commit()
             return cursor.rowcount > 0
@@ -5833,8 +5854,9 @@ except Exception as exc:
         timestamp: float = 0.0,
         *,
         expected_last_run: float | None = None,
+        expected_edited_at: float | None = None,
     ) -> bool:
-        """Record a fire, optionally only if ``last_run`` is unchanged."""
+        """Record a fire or claim a direct send against its schedule snapshot."""
         ts = timestamp or time.time()
         if expected_last_run is None:
             cursor = self._execute_write(
@@ -5843,8 +5865,7 @@ except Exception as exc:
             )
         else:
             cursor = self._execute_write(
-                "UPDATE agent_schedules SET last_run=? WHERE id=? AND last_run=?",
-                (ts, schedule_id, expected_last_run),
+                _SCHEDULE_CLAIM, (ts, schedule_id, expected_last_run, expected_edited_at),
             )
         return cursor.rowcount > 0
 
@@ -5997,6 +6018,29 @@ except Exception as exc:
             self._db.commit()
         return cleared
 
+    def abandon_missed_one_shot(
+        self, schedule: AgentSchedule, *, slot: float, now: float,
+    ) -> bool:
+        """Retire an undeliverable slot without ever making it replayable."""
+        with self._write_guard():
+            cursor = self._db.execute(
+                """UPDATE agent_schedules SET enabled=0
+                   WHERE id=? AND last_run=? AND edited_at=? AND enabled=1 AND one_shot=1"""
+                + _RECOVERY_GUARD,
+                (schedule.id, schedule.last_run, schedule.edited_at, schedule.agent_name, slot),
+            )
+            if cursor.rowcount:
+                self._db.execute(
+                    """INSERT INTO pending_schedule_wakes (
+                           schedule_id, agent_name, schedule_name, fired_at,
+                           created_at, abandoned_at, last_error
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (schedule.id, schedule.agent_name, schedule.name, slot,
+                     now, now, MISSED_SCHEDULE_REASON),
+                )
+            self._db.commit()
+            return cursor.rowcount > 0
+
     def claim_schedule_fire(
         self,
         schedule_id: int,
@@ -6006,6 +6050,8 @@ except Exception as exc:
         agent_name: str,
         schedule_name: str,
         prompt: str,
+        expected_edited_at: float | None = None,
+        recovered_slot: float | None = None,
     ) -> tuple[bool, PendingScheduleWake | None]:
         """Atomically claim one fire and create its durable ledger/outbox row.
 
@@ -6016,12 +6062,13 @@ except Exception as exc:
         if timestamp <= 0:
             raise ValueError("timestamp must be a positive exact-fire timestamp")
         created_at = time.time()
+        sql = _SCHEDULE_CLAIM
+        params: list = [timestamp, schedule_id, expected_last_run, expected_edited_at]
+        if recovered_slot is not None:
+            sql += _RECOVERY_GUARD
+            params.extend((agent_name, recovered_slot))
         with self._write_guard():
-            cursor = self._db.execute(
-                """UPDATE agent_schedules SET last_run=?
-                   WHERE id=? AND last_run=?""",
-                (timestamp, schedule_id, expected_last_run),
-            )
+            cursor = self._db.execute(sql, params)
             if cursor.rowcount == 0:
                 self._db.commit()
                 return False, None
