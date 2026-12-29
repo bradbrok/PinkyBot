@@ -23,10 +23,13 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import product
 from zoneinfo import ZoneInfo
 
 from pinky_daemon.agent_registry import (
+    MISSED_SCHEDULE_REASON,
     AgentRegistry,
+    AgentSchedule,
     PendingScheduleWake,
     RecurringScheduleStaleDrop,
 )
@@ -59,6 +62,7 @@ _RATE_LIMIT_FILE = "/tmp/claude-rate-limits.json"
 _RATE_LIMIT_THRESHOLD = 80  # percent — skip heartbeats above this
 _rate_limit_last_warned_at: float | None = None
 _CLOCK_WAKE_MAX_ATTEMPTS = 3
+_CRON_CHECKPOINT = "scheduler_last_cron_minute"
 _CRON_CATCHUP_MAX_SECONDS = 6 * 60 * 60
 _SLOW_TICK_PHASE_SECONDS = 30
 
@@ -288,6 +292,58 @@ def cron_matches(cron_expr: str, dt: datetime) -> bool:
         _log(f"scheduler: invalid cron expression {cron_expr!r}; treating as no match")
         return False
     return True
+
+
+def _latest_slot(
+    schedule: AgentSchedule, tz: ZoneInfo, minute: int, after: float,
+) -> datetime | None:
+    # Absolute minutes preserve both folds and skip nonexistent local times.
+    # Keep current-minute matching even for a newly created schedule.
+    slot = minute
+    while slot == minute or (slot > after and slot >= schedule.created_at):
+        if schedule.last_run >= slot:
+            break
+        dt = datetime.fromtimestamp(slot, tz)
+        if cron_matches(schedule.cron, dt):
+            return dt
+        slot -= 60
+    return None
+
+
+def _expired_one_shot_slot(
+    schedule: AgentSchedule, tz: ZoneInfo, after: float, through: float,
+) -> datetime | None:
+    """Find evidence of a missed one-shot without walking years of minutes."""
+    after = max(after, schedule.last_run)
+    if through <= after or through < schedule.created_at:
+        return None
+    fields = schedule.cron.split()
+    if len(fields) != 5:
+        return None
+    try:
+        minutes, hours, days, months, weekdays = (
+            [v for v in range(lo, hi + 1) if _field_matches(field, v, lo, hi)]
+            for field, (lo, hi) in zip(fields, ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6)))
+        )
+    except ValueError:
+        return None
+    day = datetime.fromtimestamp(through, tz).date()
+    first = datetime.fromtimestamp(max(after, schedule.created_at), tz).date()
+    while day >= first:
+        if day.month in months and day.day in days and day.isoweekday() % 7 in weekdays:
+            latest = 0.0
+            for hour, minute, fold in product(hours, minutes, (0, 1)):
+                local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz, fold=fold)
+                slot = local.timestamp()
+                if not (after < slot <= through and slot >= schedule.created_at):
+                    continue
+                # Reject spring gaps and choose by instant across a fold.
+                if datetime.fromtimestamp(slot, tz) == local:
+                    latest = max(latest, slot)
+            if latest:
+                return datetime.fromtimestamp(latest, tz)
+        day -= timedelta(days=1)
+    return None
 
 
 def next_cron_description(cron_expr: str) -> str:
@@ -643,6 +699,8 @@ class AgentScheduler:
         self.last_tick_completed_monotonic: float | None = None
         self._started_monotonic: float | None = None
         self._last_cron_evaluated_at = time.time()
+        self._saved_cron_minute: int | None = None
+        self._startup_schedules_ready = False
         self._prev_tick_slowest_phase = "none"
         self._prev_tick_slowest_s = 0.0
         self._last_clock_slot: dict[str, int] = {}  # agent_name -> last fired clock slot (minutes since midnight)
@@ -704,11 +762,9 @@ class AgentScheduler:
         self._restart_attempt = self._clean_ticks = 0
         self.consecutive_tick_errors = 0
         now = time.time()
-        self._last_cron_evaluated_at = now
-        self._run_outbox_reaper_if_due(now)
         self._warn_oversized_schedule_prompts(now, force=True)
-        for pending in self._registry.list_pending_schedule_wakes():
-            self.replay_pending_for_agent(pending.agent_name)
+        if self.prepare_startup_schedules():
+            self._replay_startup_wakes()
         # Queue startup catch-up before the first live tick can enqueue newer
         # cron fires. Per-agent delivery locks preserve that ordering.
         self._spawn_loop()
@@ -970,14 +1026,52 @@ class AgentScheduler:
                 "tmux delivery requires stdin-backed load-buffer"
             )
 
-    async def _check_schedules(self, now: float) -> None:
-        """Stamp due schedules fired, then deliver each agent's cohort in order."""
-        window_start = max(self._last_cron_evaluated_at, now - _CRON_CATCHUP_MAX_SECONDS)
-        if self._last_cron_evaluated_at < now - _CRON_CATCHUP_MAX_SECONDS:
+    def _read_cron_checkpoint(self, minute: int) -> int | None:
+        raw = self._registry.get_setting(_CRON_CHECKPOINT)
+        if not raw:
+            return None
+        try:
+            saved = int(raw)
+            if str(saved) == raw and 0 < saved <= minute and saved % 60 == 0:
+                return saved
+        except (TypeError, ValueError):
+            pass
+        _log("scheduler: invalid cron checkpoint, skipping pre-start slots")
+        return None
+
+    def prepare_startup_schedules(self) -> bool:
+        """Record pre-start slots once, before boot sessions can drain the outbox."""
+        if self._startup_schedules_ready:
+            return True
+        now = time.time()
+        minute = math.floor(now / 60) * 60
+        self._run_outbox_reaper_if_due(now)
+        try:
+            self._saved_cron_minute = self._read_cron_checkpoint(minute)
+            if self._saved_cron_minute is not None and self._saved_cron_minute < minute:
+                self._scan_schedules(now, self._saved_cron_minute, startup=True)
+        except Exception as exc:
+            _log(f"scheduler: startup cron scan failed, will retry: {exc}")
+            return False
+        # The current minute belongs to the live scan, even if boot takes
+        # another minute. Only that complete scan may advance the checkpoint.
+        self._last_cron_evaluated_at = minute - 1
+        self._startup_schedules_ready = True
+        return True
+
+    def _replay_startup_wakes(self) -> None:
+        pending = self._registry.list_pending_schedule_wakes()
+        for name in dict.fromkeys(row.agent_name for row in pending):
+            self.replay_pending_for_agent(name)
+
+    def _scan_schedules(
+        self, now: float, since: float, *, startup: bool = False,
+    ) -> dict[str, list]:
+        window_start = max(since, now - _CRON_CATCHUP_MAX_SECONDS)
+        if since < window_start:
             _log(
                 "scheduler: SCHEDULER_CATCHUP_TRUNCATED "
-                f"gap_s={now - self._last_cron_evaluated_at:g} "
-                f"bound_s={_CRON_CATCHUP_MAX_SECONDS}"
+                f"gap_s={now - since:g} bound_s={_CRON_CATCHUP_MAX_SECONDS}"
             )
         schedules = self._registry.get_all_schedules(enabled_only=True)
         current_minute = math.floor(now / 60) * 60
@@ -988,87 +1082,121 @@ class AgentScheduler:
             except (KeyError, ValueError):
                 tz = ZoneInfo("America/Los_Angeles")
 
-            # Walk absolute instants, not local wall minutes: folds have two
-            # instants and spring-forward gaps have none. Coalesce to latest.
-            scheduled_at = current_minute
-            while scheduled_at == current_minute or scheduled_at > window_start:
-                if schedule.last_run >= scheduled_at:
-                    break
-                if scheduled_at < current_minute and scheduled_at < schedule.created_at:
-                    break
-                dt = datetime.fromtimestamp(scheduled_at, tz=tz)
-                if cron_matches(schedule.cron, dt):
-                    break
-                scheduled_at -= 60
-            else:
+            dt = _latest_slot(schedule, tz, current_minute, window_start)
+            if dt is None and startup and schedule.one_shot and since < window_start:
+                dt = _expired_one_shot_slot(schedule, tz, since, window_start)
+            if dt is None:
                 continue
-            if schedule.last_run >= scheduled_at or (
-                scheduled_at < current_minute and scheduled_at < schedule.created_at
-            ):
-                continue
-
-            if cron_matches(schedule.cron, dt):
-                if schedule.direct_send:
-                    claimed = self._registry.update_schedule_last_run(
-                        schedule.id,
-                        now,
-                        expected_last_run=schedule.last_run,
-                    )
-                else:
-                    claimed, _ledger_row = (
-                        self._registry.claim_schedule_fire(
-                            schedule.id,
-                            timestamp=now,
-                            expected_last_run=schedule.last_run,
-                            agent_name=schedule.agent_name,
-                            schedule_name=schedule.name,
-                            prompt=(
-                                schedule.prompt
-                                or f"Scheduled wake: {schedule.name}"
-                            ),
+            scheduled_at = dt.timestamp()
+            lateness = max(0.0, now - scheduled_at)
+            prompt = schedule.prompt or f"Scheduled wake: {schedule.name}"
+            if startup:
+                if scheduled_at == current_minute:
+                    continue
+                if schedule.direct_send or scheduled_at <= window_start:
+                    if not schedule.one_shot or self._registry.abandon_missed_one_shot(
+                        schedule, slot=scheduled_at, now=now,
+                    ):
+                        _log(
+                            f"scheduler: schedule={schedule.id} slot={dt.isoformat()} "
+                            f"{MISSED_SCHEDULE_REASON}"
                         )
-                    )
-                if not claimed:
+                    continue
+                if not schedule.one_shot and any(
+                    cron_matches(schedule.cron, datetime.fromtimestamp(current_minute + step, tz))
+                    for step in range(60, 301, 60)
+                ):
                     _log(
-                        f"scheduler: lost last_run claim race for "
-                        f"#{schedule.id} — skipping fire"
+                        f"scheduler: schedule={schedule.id} skipping missed slot, "
+                        "next fire within five minutes"
                     )
                     continue
-                late = scheduled_at < current_minute
-                lateness = max(0.0, now - scheduled_at)
-                if late:
-                    _log(
-                        f"scheduler: LATE_FIRE schedule={schedule.id} "
-                        f"scheduled_minute={dt.isoformat()} lateness_s={lateness:g}"
+                if lateness > 120:
+                    prompt = (
+                        f"[Late wake: due {dt:%Y-%m-%d %H:%M %Z}, the daemon was down]\n{prompt}"
                     )
-                trace_event(
-                    self._registry, "enqueue", schedule_id=schedule.id, fired_at=now,
-                    agent_name=schedule.agent_name, schedule_name=schedule.name,
-                    prompt=schedule.prompt or f"Scheduled wake: {schedule.name}",
-                    scheduled_minute=dt.isoformat(), late_fire=int(late), lateness_s=lateness,
+
+            if schedule.direct_send:
+                claimed = self._registry.update_schedule_last_run(
+                    schedule.id,
+                    now,
+                    expected_last_run=schedule.last_run,
                 )
-                _log(f"scheduler: firing schedule '{schedule.name}' for agent '{schedule.agent_name}' (direct_send={schedule.direct_send}, one_shot={schedule.one_shot})")
-                if self._activity:
-                    try:
-                        self._activity.log(schedule.agent_name, "schedule_fired", f"Schedule '{schedule.name}' fired")
-                    except Exception:
-                        pass
-                # Carry the exact fire identity on this queued snapshot. A
-                # later minute can advance the DB row while this cohort still
-                # waits behind a long turn, so failure paths must never reread
-                # mutable last_run from storage.
-                schedule.last_run = now
+            else:
+                claimed, _ = self._registry.claim_schedule_fire(
+                    schedule.id,
+                    timestamp=now,
+                    expected_last_run=schedule.last_run,
+                    agent_name=schedule.agent_name,
+                    schedule_name=schedule.name,
+                    prompt=prompt,
+                    **({"recovered_slot": scheduled_at} if startup else {}),
+                )
+            if not claimed:
+                _log(
+                    f"scheduler: lost last_run claim race for "
+                    f"#{schedule.id} — skipping fire"
+                )
+                continue
+            late = scheduled_at < current_minute
+            if late:
+                _log(
+                    f"scheduler: LATE_FIRE schedule={schedule.id} "
+                    f"scheduled_minute={dt.isoformat()} lateness_s={lateness:g}"
+                )
+            trace_event(
+                self._registry, "enqueue", schedule_id=schedule.id, fired_at=now,
+                agent_name=schedule.agent_name, schedule_name=schedule.name,
+                prompt=prompt,
+                scheduled_minute=dt.isoformat(), late_fire=int(late), lateness_s=lateness,
+            )
+            _log(
+                f"scheduler: firing schedule '{schedule.name}' for agent '{schedule.agent_name}' "
+                f"(direct_send={schedule.direct_send}, one_shot={schedule.one_shot})"
+            )
+            if self._activity:
+                try:
+                    self._activity.log(
+                        schedule.agent_name, "schedule_fired", f"Schedule '{schedule.name}' fired",
+                    )
+                except Exception:
+                    pass
+            # Carry the exact fire identity on this queued snapshot. A
+            # later minute can advance the DB row while this cohort still
+            # waits behind a long turn, so failure paths must never reread
+            # mutable last_run from storage.
+            schedule.last_run = now
 
-                # Auto-disable one-shot schedules after firing
-                if schedule.one_shot:
+            # Wake one-shots were disabled inside the winning outbox claim.
+            if schedule.one_shot:
+                if schedule.direct_send:
                     self._registry.toggle_schedule(schedule.id, False)
-                    _log(f"scheduler: one-shot schedule '{schedule.name}' (#{schedule.id}) auto-disabled after firing")
+                _log(
+                    f"scheduler: one-shot schedule '{schedule.name}' (#{schedule.id}) "
+                    "auto-disabled after firing"
+                )
 
+            if not startup:
                 due_by_agent.setdefault(schedule.agent_name, []).append(schedule)
+        return due_by_agent
 
+    async def _check_schedules(self, now: float) -> None:
+        """Stamp due schedules fired, then deliver each agent's cohort in order."""
+        if self._running and not self._startup_schedules_ready:
+            if not self.prepare_startup_schedules():
+                raise RuntimeError("startup cron scan incomplete")
+            self._replay_startup_wakes()
+        due_by_agent = self._scan_schedules(now, self._last_cron_evaluated_at)
         # Commit evaluation progress only after every schedule was checked.
         # A failed pass can retry unclaimed slots; last_run fences prior claims.
         self._last_cron_evaluated_at = max(self._last_cron_evaluated_at, now)
+        minute = math.floor(now / 60) * 60
+        if minute != self._saved_cron_minute:
+            try:
+                self._registry.set_setting(_CRON_CHECKPOINT, str(minute))
+                self._saved_cron_minute = minute
+            except Exception as exc:
+                _log(f"scheduler: cron checkpoint write failed, will retry: {exc}")
         cohort_started: list[asyncio.Event] = []
         for agent_name, due_schedules in due_by_agent.items():
             attempt_started = asyncio.Event()

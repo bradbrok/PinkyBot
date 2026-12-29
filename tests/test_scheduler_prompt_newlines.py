@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -298,3 +299,25 @@ async def test_replay_checks_original_paste_text_for_an_existing_marker(
     await scheduler._replay_pending_for_agent("worker")
     assert checked and set(checked) == {stored}
     assert not _pastes(harness)
+
+
+async def test_late_recovery_matches_the_prefixed_transcript(harness, scheduler, monkeypatch):
+    from pinky_daemon import agent_registry
+
+    reg = harness.registry
+    now = harness.clock.now
+    monkeypatch.setattr(agent_registry, "time", SimpleNamespace(time=lambda: harness.clock.now))
+    harness.clock.now -= 300
+    reg.set_setting("scheduler_last_cron_minute", str(int(now - 300)))
+    schedule = reg.add_schedule("worker", "57 * * * *", prompt="check\nstatus", timezone="UTC")
+    harness.clock.now = now
+    scheduler.prepare_startup_schedules()
+    replay = asyncio.create_task(scheduler._replay_pending_for_agent("worker"))
+    harness.tasks.append(replay)
+    await _settle()
+    expected = "[Late wake: due 2027-01-15 07:57 UTC, the daemon was down]\ncheck\nstatus"
+    assert _pastes(harness) == [expected]
+    await _rows(harness, _user(expected))
+    await asyncio.wait_for(replay, timeout=2)
+    row = reg.get_schedule_wake_by_fire(schedule.id, now)
+    assert row.prompt == row.pasted_prompt == expected and row.accepted_at == now

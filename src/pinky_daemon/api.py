@@ -75,6 +75,7 @@ from pinky_daemon.agent_comms import (
     FileTransferSourceMissingError,
 )
 from pinky_daemon.agent_registry import (
+    MISSED_SCHEDULE_REASON,
     Agent,
     AgentAlreadyExistsError,
     AgentPathContainmentError,
@@ -4391,6 +4392,13 @@ def create_api(
                         "by the restart. "
                         "It may not have run. Check before redoing."
                     )
+                elif row.abandoned_at and row.last_error == MISSED_SCHEDULE_REASON:
+                    if now - row.abandoned_at < ABANDONED_PASTE_OWED_WINDOW_SECONDS:
+                        slot = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(row.fired_at))
+                        owed.append(
+                            f"- {row.name} (schedule #{row.schedule_id}, due {slot}): "
+                            f"{MISSED_SCHEDULE_REASON}; decide whether it is still needed"
+                        )
                 elif row.pasted_at:
                     if row.parked_at > 0:
                         continue
@@ -16089,6 +16097,9 @@ npm run build</pre>
             restart_sessions = {}
         fresh_after_label_migration.update(migrated_at_boot)
 
+        # Record missed slots before any boot session builds its wake context.
+        # Delivery stays with the existing per-session and scheduler replay hooks.
+        scheduler.prepare_startup_schedules()
         listener_readiness = app.state.api_readiness
         listener_readiness.start()
         pending_pollers = []

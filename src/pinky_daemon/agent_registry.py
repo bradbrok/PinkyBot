@@ -947,6 +947,19 @@ class AgentSchedule:
         }
 
 
+MISSED_SCHEDULE_REASON = "missed while the daemon was down, not fired"
+
+# Check edits and outstanding work inside the claim. A slot before the
+# last edit or re-enable never belonged to the current definition.
+# Drain-parked wakes remain owed until released or abandoned.
+_RECOVERY_GUARD = """
+    AND enabled=1 AND agent_name=? AND edited_at<=?
+    AND NOT EXISTS (
+        SELECT 1 FROM pending_schedule_wakes
+        WHERE schedule_id=agent_schedules.id
+          AND accepted_at=0 AND parked_at=0 AND abandoned_at=0
+    )"""
+
 _SCHEDULE_WAKE_SELECT = """SELECT id, schedule_id, agent_name, schedule_name, prompt,
     fired_at, created_at, attempts, parked_at, accepted_at, failed_at, last_error,
     abandoned_at, drain_parked_at, released_at, pasted_at, pasted_session_id, pasted_prompt,
@@ -2360,6 +2373,7 @@ class AgentRegistry:
             row[1] for row in self._db.execute("PRAGMA table_info(agent_schedules)").fetchall()
         }
         sched_migrations = [
+            ("edited_at", "REAL NOT NULL DEFAULT 0"),
             ("direct_send", "INTEGER NOT NULL DEFAULT 0"),
             ("target_channel", "TEXT NOT NULL DEFAULT ''"),
             ("one_shot", "INTEGER NOT NULL DEFAULT 0"),
@@ -5779,8 +5793,8 @@ except Exception as exc:
 
             set_clause = ", ".join(f"{field}=?" for field in updates)
             cursor = self._db.execute(
-                f"UPDATE agent_schedules SET {set_clause} WHERE id=?",
-                list(updates.values()) + [schedule_id],
+                f"UPDATE agent_schedules SET {set_clause}, edited_at=? WHERE id=?",
+                [*updates.values(), time.time(), schedule_id],
             )
             self._db.commit()
             if cursor.rowcount == 0:
@@ -5821,8 +5835,10 @@ except Exception as exc:
                     exclude_schedule_id=schedule_id,
                 )
             cursor = self._db.execute(
-                "UPDATE agent_schedules SET enabled=? WHERE id=? AND (? IS NULL OR agent_name=?)",
-                (int(enabled), schedule_id, agent_name, agent_name),
+                """UPDATE agent_schedules SET enabled=?,
+                       edited_at=CASE WHEN enabled=0 AND ? THEN ? ELSE edited_at END
+                   WHERE id=? AND (? IS NULL OR agent_name=?)""",
+                (int(enabled), int(enabled), time.time(), schedule_id, agent_name, agent_name),
             )
             self._db.commit()
             return cursor.rowcount > 0
@@ -5997,6 +6013,28 @@ except Exception as exc:
             self._db.commit()
         return cleared
 
+    def abandon_missed_one_shot(
+        self, schedule: AgentSchedule, *, slot: float, now: float,
+    ) -> bool:
+        """Retire an undeliverable slot without ever making it replayable."""
+        with self._write_guard():
+            cursor = self._db.execute(
+                """UPDATE agent_schedules SET enabled=0
+                   WHERE id=? AND last_run=? AND one_shot=1""" + _RECOVERY_GUARD,
+                (schedule.id, schedule.last_run, schedule.agent_name, slot),
+            )
+            if cursor.rowcount:
+                self._db.execute(
+                    """INSERT INTO pending_schedule_wakes (
+                           schedule_id, agent_name, schedule_name, fired_at,
+                           created_at, abandoned_at, last_error
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (schedule.id, schedule.agent_name, schedule.name, slot,
+                     now, now, MISSED_SCHEDULE_REASON),
+                )
+            self._db.commit()
+            return cursor.rowcount > 0
+
     def claim_schedule_fire(
         self,
         schedule_id: int,
@@ -6006,6 +6044,7 @@ except Exception as exc:
         agent_name: str,
         schedule_name: str,
         prompt: str,
+        recovered_slot: float | None = None,
     ) -> tuple[bool, PendingScheduleWake | None]:
         """Atomically claim one fire and create its durable ledger/outbox row.
 
@@ -6016,12 +6055,15 @@ except Exception as exc:
         if timestamp <= 0:
             raise ValueError("timestamp must be a positive exact-fire timestamp")
         created_at = time.time()
+        sql = """UPDATE agent_schedules SET last_run=?,
+                     enabled=CASE WHEN one_shot=1 THEN 0 ELSE enabled END
+                 WHERE id=? AND last_run=?"""
+        params: list = [timestamp, schedule_id, expected_last_run]
+        if recovered_slot is not None:
+            sql += _RECOVERY_GUARD
+            params.extend((agent_name, recovered_slot))
         with self._write_guard():
-            cursor = self._db.execute(
-                """UPDATE agent_schedules SET last_run=?
-                   WHERE id=? AND last_run=?""",
-                (timestamp, schedule_id, expected_last_run),
-            )
+            cursor = self._db.execute(sql, params)
             if cursor.rowcount == 0:
                 self._db.commit()
                 return False, None
