@@ -594,24 +594,74 @@ class TestUpdateWakeSchedule:
 # ── list_my_schedules ─────────────────────────────────────────────────────────
 
 class TestListMySchedules:
-    def test_with_schedules(self, srv):
-        resp = {
-            "schedules": [
-                {"id": 1, "name": "morning", "cron": "0 8 * * *", "enabled": True, "prompt": "Wake up!", "last_run": 0},
-                {"id": 2, "name": "evening", "cron": "0 20 * * *", "enabled": False, "prompt": "Evening review", "last_run": 1234567890},
-            ]
-        }
-        with _ok(resp):
-            result = _tools(srv)["list_my_schedules"]()
-        assert "morning" in result
-        assert "evening" in result
-        assert "active" in result
-        assert "disabled" in result
+    NOW = 1_800_000_000
+    RECENT = NOW - (23 * 60 + 59) * 60
+    OLD = NOW - (24 * 60 + 1) * 60
+    ACTIVE = {
+        "id": 1, "name": "morning", "cron": "0 8 * * *", "enabled": True, "prompt": "Wake up!",
+    }
+    DISABLED = {
+        "id": 2, "name": "evening", "cron": "0 20 * * *", "enabled": False, "prompt": "Review",
+    }
+    ACTIVE_LINE = "#1 [active] morning: 0 8 * * * — Wake up! (never run, never delivered)"
+
+    def _list(self, srv, rows, **options):
+        with _ok({"schedules": rows}), patch("pinky_self.server.time.time", return_value=self.NOW):
+            return _tools(srv)["list_my_schedules"](**options)
+
+    def test_active_only_has_no_footer(self, srv):
+        assert self._list(srv, [self.ACTIVE]) == self.ACTIVE_LINE
+
+    @pytest.mark.parametrize("last_run,accepted", [
+        (RECENT, OLD), (OLD, RECENT), (NOW - 86_400, None),
+    ])
+    def test_latest_fire_keeps_one_shot_without_changing_row(self, srv, last_run, accepted):
+        row = dict(self.DISABLED, one_shot=True, last_run=last_run, last_accepted_fired_at=accepted)
+        assert self._list(srv, [row]) == (
+            "#2 [disabled] evening: 0 20 * * * — Review "
+            f"(last ran at {last_run}, never delivered)"
+        )
+
+    def test_hides_old_one_shot_and_recent_disabled_recurring(self, srv):
+        old = dict(self.DISABLED, one_shot=True, last_run=self.OLD, last_delivered=self.NOW)
+        recurring = dict(self.DISABLED, id=3, one_shot=False, last_run=self.RECENT)
+        assert self._list(srv, [old, self.ACTIVE, recurring]) == (
+            f"{self.ACTIVE_LINE}\n"
+            "2 disabled schedules hidden. Use include_disabled=true to show all."
+        )
+
+    @pytest.mark.parametrize("times", [
+        {}, {"last_run": None}, {"last_run": "unknown", "last_accepted_fired_at": []},
+        {"last_run": {}, "last_accepted_fired_at": "invalid"}, {"last_run": float("inf")},
+        {"last_accepted_fired_at": OLD}, {"last_run": NOW + 60},
+    ])
+    def test_no_valid_fire_leaves_all_hidden(self, srv, times):
+        row = dict(self.DISABLED, one_shot=True, **times)
+        assert self._list(srv, [row]) == (
+            "No active schedules.\n"
+            "1 disabled schedule hidden. Use include_disabled=true to show all."
+        )
+
+    def test_bad_time_does_not_hide_valid_fire(self, srv):
+        row = dict(self.DISABLED, one_shot=True, last_run=None, last_accepted_fired_at=self.RECENT)
+        assert self._list(srv, [row]) == (
+            "#2 [disabled] evening: 0 20 * * * — Review (never run, never delivered)"
+        )
+
+    def test_include_disabled_preserves_full_output(self, srv):
+        old = dict(self.DISABLED, one_shot=True, last_run=120.0, last_delivered=125.5)
+        rows = [old, self.ACTIVE, dict(self.DISABLED, id=3, prompt="x" * 90)]
+        assert self._list(srv, rows, include_disabled=True) == (
+            "#2 [disabled] evening: 0 20 * * * — Review "
+            "(last ran at 120.0, last delivered at 125.5)\n"
+            f"{self.ACTIVE_LINE}\n"
+            f"#3 [disabled] evening: 0 20 * * * — {'x' * 80} (never run, never delivered)"
+        )
 
     def test_no_schedules(self, srv):
         with _ok({"schedules": []}):
             result = _tools(srv)["list_my_schedules"]()
-        assert "No schedules" in result
+        assert result == "No schedules set."
 
     def test_api_error_not_reported_as_empty(self, srv):
         with _ok({"error": "connection refused"}):
