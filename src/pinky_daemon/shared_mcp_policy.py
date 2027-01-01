@@ -40,6 +40,7 @@ def install_tool_policy(mcp, mount, registry, skills, signing_key_resolver):
         _current_dream_correlation,
         _log,
         derive_mcp_bearer,
+        record_session_ready,
     )
 
     def current():
@@ -97,7 +98,12 @@ def install_tool_policy(mcp, mount, registry, skills, signing_key_resolver):
         )
 
     async def list_tools():
-        principal, _ = current()
+        principal, correlation = current()
+        # A dream run is a separate process with the agent's identity.
+        if principal.name and not correlation:
+            session = mcp.get_context().request_context.request.scope.get("pinky.mcp_session")
+            if session:
+                record_session_ready(session, principal.name)
         mode = policy_mode(_log)
         tools = await mcp.list_tools()
         if mode == "off":

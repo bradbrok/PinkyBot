@@ -24,7 +24,7 @@ BLOCKED = (
     "send_tmux_pane_keys", "forward_to_agent", "wake_agent", "_wake_callback",
     "_dream_callback", "_librarian_callback", "_trigger_librarian", "_heartbeat_resurrect",
     "_is_resurrectable", "_notify_scheduler_agent", "_watchdog_recover",
-    "_watchdog_mcp_notice", "_watchdog_mcp_recover", "admin_force_restart_agent",
+    "_watchdog_mcp_notice", "_watchdog_mcp_reconnect", "_watchdog_mcp_recover", "admin_force_restart_agent",
     "_get_watchdog_config", "_watchdog_tmux_liveness", "_watchdog_login_wall_probe", "_watchdog_login_wall_freeze",
     "_storage_cleanup_control",
     "_container_start_main", "containerize_agent", "decontainerize_agent",

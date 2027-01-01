@@ -16,8 +16,9 @@ import asyncio
 import logging
 import math
 import time
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from typing import Any, Callable, Coroutine
+from typing import Any, AsyncContextManager, Callable, Coroutine
 
 from pinky_daemon.auth_relay import extract_oauth_url
 from pinky_daemon.scheduler import _log as _safe_log
@@ -385,6 +386,7 @@ class SessionWatchdog:
         agent_config_fn: Callable[[str], WatchdogConfig] | None = None,
         mcp_bind_status_fn: Callable[[str], dict] | None = None,
         mcp_recover_fn: Callable[[str, str, str, McpRecoveryRequest], Coroutine] | None = None,
+        mcp_reconnect_fn: Callable[[str, Any], AsyncContextManager[bool]] | None = None,
         mcp_notice_fn: Callable[[str, str], Coroutine[Any, Any, bool]] | None = None,
         tmux_liveness_fn: Callable[
             [str, str, Any],
@@ -463,6 +465,9 @@ class SessionWatchdog:
         # mcp_recover_fn force-fresh restarts a wedged-MCP session.
         self._mcp_bind_status_fn = mcp_bind_status_fn
         self._mcp_recover_fn = mcp_recover_fn
+        # #1354: repair in the open pane, tried once per agent and gateway epoch.
+        self._mcp_reconnect_fn = mcp_reconnect_fn
+        self._mcp_reconnect_epochs: dict[str, str] = {}
         self._mcp_recovery_pending: McpRecoveryRequest | None = None
         self._mcp_notice_fn = mcp_notice_fn
         # Keep the retry budget when a replacement temporarily unregisters.
@@ -1495,12 +1500,38 @@ class SessionWatchdog:
             if self._mcp_recovery_pending is request:
                 self._mcp_recovery_pending = None
 
+    async def _reconnect_mcp(
+        self, snap: _SessionSnapshot, status: dict, held: AsyncExitStack,
+    ) -> bool:
+        """Repair the tools in the open pane, which keeps the conversation (#1354).
+
+        The pane takes no message until ``held`` closes: one that arrives now is
+        delivered after the repair, or to the relaunched session if this fails.
+        """
+        name, epoch = snap.agent_name, status.get("gateway_epoch", "")
+        if self._mcp_reconnect_fn is None or self._mcp_reconnect_epochs.get(name) == epoch:
+            return False
+        self._mcp_reconnect_epochs[name] = epoch
+        started = time.monotonic()
+        try:
+            if not await held.enter_async_context(self._mcp_reconnect_fn(name, snap.session)):
+                return False
+        except Exception as exc:
+            _warn("watchdog MCP reconnect failed for %s: %s", name, type(exc).__name__)
+            return False
+        _safe_log(
+            f"watchdog: MCP-recovered {name}/{snap.label} (/mcp reconnect in the open pane, "
+            f"{time.monotonic() - started:.1f}s, no relaunch)"
+        )
+        return True
+
     async def _evaluate_mcp_bind(
         self, snap: _SessionSnapshot, state: _AgentState,
         cfg: WatchdogConfig, now: float,
     ) -> bool:
         """Force-fresh recover an agent whose MCP transport is wedged for the
         current gateway generation (#663). Returns True if a recovery fired.
+        ``_reconnect_mcp`` goes first; when it works, nothing is relaunched.
 
         Flag-gated (``cfg.mcp_recover``). The bind signal is the agent's own
         heartbeat: ``send_heartbeat`` is an MCP tool call, so a heartbeat-enabled
@@ -1621,14 +1652,18 @@ class SessionWatchdog:
                 f"nonce={probe.get('nonce')}, ~{int(probe.get('age_sec') or 0)}s "
                 "unanswered) — corroborates wedge"
             )
-        _warn("watchdog MCP-recovering %s: %s", snap.agent_name, reason)
-        try:
-            fired = await self._attempt_mcp_recovery(
-                snap, status, reason, lambda at: self._record_mcp_attempt(state, at), now=now,
-            )
-        except Exception as exc:
-            _warn("watchdog MCP recovery failed for %s: %s", snap.agent_name, type(exc).__name__)
-            return False
+        async with AsyncExitStack() as held:
+            if await self._reconnect_mcp(snap, status, held):
+                state.mcp_unbound_since = 0.0
+                return False
+            _warn("watchdog MCP-recovering %s: %s", snap.agent_name, reason)
+            try:
+                fired = await self._attempt_mcp_recovery(
+                    snap, status, reason, lambda at: self._record_mcp_attempt(state, at), now=now,
+                )
+            except Exception as exc:
+                _warn("watchdog MCP recovery failed for %s: %s", snap.agent_name, type(exc).__name__)
+                return False
         if not fired:
             return False
 
