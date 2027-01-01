@@ -21,6 +21,9 @@ sandbox (per-agent key only).
      agents reach MCP via SSE at `host.containers.internal:8890`. Binding
      beyond loopback is safe because non-loopback shared-MCP requests now
      REQUIRE the per-agent bearer token (see Security below).
+   - Optional: `PINKY_SHARED_MCP_TRANSPORT=http` (default `sse`) writes
+     streamable HTTP entries to `.mcp.json` instead of SSE.
+     `PINKY_SHARED_MCP_HTTP_AGENTS=name1,name2` opts in single agents.
    - Optional: `PINKY_CONTAINER_MEMORY` (default `2g`), 
      `PINKY_CONTAINER_PIDS_LIMIT` (default `2048`) — `0` disables a cap.
    - Optional: `PINKY_CONTAINER_DAEMON_URL` (default

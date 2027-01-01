@@ -1155,6 +1155,119 @@ class TestWriteMcpJsonSharedMode:
             api_mod.SHARED_MCP_HOST = orig_host
 
 
+class TestSharedMcpClientTransport:
+    """PINKY_SHARED_MCP_TRANSPORT / PINKY_SHARED_MCP_HTTP_AGENTS select the
+    client transport written to .mcp.json; the server always mounts both."""
+
+    CORE = {"pinky-memory": "memory", "pinky-self": "self", "pinky-messaging": "messaging"}
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        import pinky_daemon.api as api_mod
+
+        monkeypatch.setattr(api_mod, "SHARED_MCP_ENABLED", True)
+        monkeypatch.delenv("PINKY_SHARED_MCP_TRANSPORT", raising=False)
+        monkeypatch.delenv("PINKY_SHARED_MCP_HTTP_AGENTS", raising=False)
+        api_mod._global_shared_mcp_transport.cache_clear()
+
+    def _write(self, tmp_path, name="agent-a", **fields):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        import pinky_daemon.api as api_mod
+
+        registry = MagicMock()
+        registry.get.return_value = SimpleNamespace(**fields)
+        registry.list_mcp_servers.return_value = []
+        registry.get_or_create_signing_key = lambda agent: f"{agent}-signing-key"
+        work_dir = tmp_path / name
+        work_dir.mkdir(exist_ok=True)
+        api_mod._write_mcp_json(work_dir, name, agent_registry=registry)
+        return json.loads((work_dir / ".mcp.json").read_text())["mcpServers"]
+
+    def _expected(self, transport, name="agent-a", host="127.0.0.1"):
+        path = {"http": "http/mcp", "sse": "sse"}[transport]
+        return {
+            server: {
+                "type": transport,
+                "url": f"http://{host}:{SHARED_MCP_PORT}/mcp/{mount}/{path}",
+                "headers": {
+                    "X-Agent-Name": name,
+                    "Authorization": f"Bearer {derive_mcp_bearer(f'{name}-signing-key')}",
+                },
+                "alwaysLoad": True,
+            }
+            for server, mount in self.CORE.items()
+        }
+
+    def test_default_is_sse(self, tmp_path):
+        assert self._write(tmp_path) == self._expected("sse")
+
+    @pytest.mark.parametrize("value", ["http", " HTTP "])
+    def test_global_http(self, tmp_path, monkeypatch, value):
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", value)
+        assert self._write(tmp_path) == self._expected("http")
+
+    def test_container_agent_http(self, tmp_path, monkeypatch):
+        import pinky_daemon.api as api_mod
+
+        monkeypatch.setattr(api_mod, "SHARED_MCP_ENABLED", False)
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", "http")
+        assert self._write(tmp_path, isolation_mode="container") == self._expected(
+            "http", host="host.containers.internal"
+        )
+
+    def test_agent_list_opts_in_exact_names_only(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PINKY_SHARED_MCP_HTTP_AGENTS", " other, agent-a ")
+        assert self._write(tmp_path) == self._expected("http")
+        assert self._write(tmp_path, "agent-b") == self._expected("sse", "agent-b")
+        assert self._write(tmp_path, "agent") == self._expected("sse", "agent")
+
+    def test_unknown_value_is_sse_with_one_log_line(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", "websocket")
+        for name in ("agent-a", "agent-b"):
+            assert self._write(tmp_path, name) == self._expected("sse", name)
+        logged = [
+            line for line in capsys.readouterr().err.splitlines()
+            if "PINKY_SHARED_MCP_TRANSPORT" in line
+        ]
+        assert len(logged) == 1 and "websocket" in logged[0]
+
+    @pytest.mark.parametrize("fields", [
+        {"runtime": "codex_cli"},
+        {"provider_url": "http://provider.example"},
+        {"provider_key": "k"},
+        {"provider_ref": "p"},
+    ])
+    def test_global_http_leaves_codex_and_custom_providers_on_sse(
+        self, tmp_path, monkeypatch, fields
+    ):
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", "http")
+        assert self._write(tmp_path, **fields) == self._expected("sse")
+        monkeypatch.setenv("PINKY_SHARED_MCP_HTTP_AGENTS", "agent-a")
+        assert self._write(tmp_path, **fields) == self._expected("http")
+
+    def test_switching_back_replaces_the_whole_entry(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", "http")
+        assert self._write(tmp_path) == self._expected("http")
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", "sse")
+        assert self._write(tmp_path) == self._expected("sse")
+
+    @pytest.mark.parametrize("transport", ["sse", "http"])
+    def test_emitted_urls_are_served(self, tmp_path, monkeypatch, transport):
+        """The written path must reach an MCP route, not only the mount."""
+        from starlette.testclient import TestClient
+
+        monkeypatch.setenv("PINKY_SHARED_MCP_TRANSPORT", transport)
+        entry = self._write(tmp_path)["pinky-self"]
+        app = SharedMcpManager(signing_key_resolver=lambda a: f"{a}-signing-key")._create_app()
+        path = entry["url"].split(str(SHARED_MCP_PORT), 1)[1]
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            # Wrong method on a real route is 405; an unrouted path is 404.
+            assert client.put(path, headers=entry["headers"]).status_code == 405
+
+
 class TestMemoryStorePool:
     """Tests for the MemoryStorePool used in shared SSE mode."""
 
